@@ -1,14 +1,16 @@
 apiVersion: v2
 name: voltrash
-description: Kubernetes operator that purges trashed project volumes once their retention has passed
+description: Kubernetes 存储回收站算子，按保留期策略安全清理已移入回收站的项目持久卷 PVC
 home: https://github.com/scclabs/voltrash
 sources:
   - https://github.com/scclabs/voltrash
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.3.0
+appVersion: "0.3.0"
 keywords:
   - kubernetes
   - operator
   - trash
   - persistentvolumeclaim
+annotations:
+  org.opencontainers.image.source: https://github.com/scclabs/voltrash

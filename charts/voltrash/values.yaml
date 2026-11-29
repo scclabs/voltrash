@@ -18,9 +18,9 @@ leaderElection: false
 extraArgs: []
 
 # The platform ConfigMap that workspace renders. Only its trashRetention is read,
-# for volumes trashed without a project retention.
+# for volumes trashed without a project retention. Empty namespace defaults to .Release.Namespace.
 platform:
-  namespace: workspace-system
+  namespace: ""
   configMap: workspace-platform
 
 resources:
