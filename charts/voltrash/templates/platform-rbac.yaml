@@ -3,7 +3,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "voltrash.fullname" . }}-platform
-  namespace: {{ .Values.platform.namespace }}
+  namespace: {{ .Values.platform.namespace | default .Release.Namespace }}
   labels:
     {{- include "voltrash.labels" . | nindent 4 }}
 rules:
@@ -20,7 +20,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "voltrash.fullname" . }}-platform
-  namespace: {{ .Values.platform.namespace }}
+  namespace: {{ .Values.platform.namespace | default .Release.Namespace }}
   labels:
     {{- include "voltrash.labels" . | nindent 4 }}
 roleRef:
