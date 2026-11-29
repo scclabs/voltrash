@@ -1,5 +1,5 @@
 # Image URL to use all building/pushing image targets
-IMG ?= ghcr.io/wutz/volumetrash:latest
+IMG ?= ghcr.io/scclabs/voltrash:latest
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
@@ -13,8 +13,8 @@ CONTAINER_TOOL ?= docker
 
 # PLATFORM_NAMESPACE and PLATFORM_CONFIGMAP locate the platform ConfigMap that
 # `make run` reads for the default trash retention.
-PLATFORM_NAMESPACE ?= forgeai-system
-PLATFORM_CONFIGMAP ?= forgeai-platform
+PLATFORM_NAMESPACE ?= workspace-system
+PLATFORM_CONFIGMAP ?= workspace-platform
 
 # Setting SHELL to bash allows bash commands to be executed by recipes.
 SHELL = /usr/bin/env bash -o pipefail
@@ -82,9 +82,9 @@ docker-push: ## Push the manager image.
 ##@ Helm
 
 HELM ?= helm
-CHART_DIR ?= charts/volumetrash
+CHART_DIR ?= charts/voltrash
 CHART_VERSION ?= 0.1.0
-CHART_REPO ?= oci://ghcr.io/wutz/charts
+CHART_REPO ?= oci://ghcr.io/scclabs/charts
 
 .PHONY: helm-lint
 helm-lint: ## Lint the Helm chart.
@@ -92,7 +92,7 @@ helm-lint: ## Lint the Helm chart.
 
 .PHONY: helm-template
 helm-template: ## Render the Helm chart with its default values.
-	$(HELM) template volumetrash $(CHART_DIR) --namespace forgeai-system
+	$(HELM) template voltrash $(CHART_DIR) --namespace workspace-system
 
 .PHONY: helm-package
 helm-package: ## Package the Helm chart into dist/.
@@ -101,7 +101,7 @@ helm-package: ## Package the Helm chart into dist/.
 
 .PHONY: helm-push
 helm-push: ## Push the packaged Helm chart to the OCI registry.
-	$(HELM) push dist/volumetrash-$(CHART_VERSION).tgz $(CHART_REPO)
+	$(HELM) push dist/voltrash-$(CHART_VERSION).tgz $(CHART_REPO)
 
 ##@ Build dependencies
 

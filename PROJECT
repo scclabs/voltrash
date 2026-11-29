@@ -3,11 +3,11 @@
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
 cliVersion: 4.16.0
-domain: wutz.dev
+domain: scclabs.dev
 layout:
 - go.kubebuilder.io/v4
-projectName: volumetrash
-repo: github.com/wutz/volumetrash
+projectName: voltrash
+repo: github.com/scclabs/voltrash
 resources:
 - controller: true
   core: true

@@ -1,6 +1,6 @@
 // Package config reads the platform settings the operator needs from the
-// platform ConfigMap that forgeai renders. Only trashRetention is read; the
-// other keys belong to forgeai and the project operator, which ignore the keys
+// platform ConfigMap that workspace renders. Only trashRetention is read; the
+// other keys belong to workspace and the project operator, which ignore the keys
 // they do not use.
 package config
 
@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	// DefaultConfigMapName is the platform ConfigMap that forgeai renders.
-	DefaultConfigMapName = "forgeai-platform"
+	// DefaultConfigMapName is the platform ConfigMap that workspace renders.
+	DefaultConfigMapName = "workspace-platform"
 	// DefaultTrashRetention is kept when the platform config does not set one.
 	DefaultTrashRetention = 7 * 24 * time.Hour
 

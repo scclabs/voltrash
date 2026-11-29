@@ -2,11 +2,12 @@ name: Release
 
 # Publishes the operator image and its Helm chart for a
 # v<major>.<minor>.<patch> tag:
-#   ghcr.io/wutz/volumetrash:<version>
-#   oci://ghcr.io/wutz/charts/volumetrash:<version>
+#   ghcr.io/scclabs/voltrash:<version>
+#   oci://ghcr.io/scclabs/charts/voltrash:<version>
 # The chart's default image is the one above.
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -70,11 +71,11 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: printf '%s' "$GITHUB_TOKEN" | ko login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
-      # --bare pushes to KO_DOCKER_REPO itself, so the image is ghcr.io/wutz/volumetrash.
+      # --bare pushes to KO_DOCKER_REPO itself, so the image is ghcr.io/scclabs/voltrash.
       - name: Build and push the image
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          KO_DOCKER_REPO: ghcr.io/wutz/volumetrash
+          KO_DOCKER_REPO: ghcr.io/scclabs/voltrash
         run: ko build --bare --sbom=none --platform=linux/amd64,linux/arm64 --tags "$VERSION" ./cmd
 
   chart:

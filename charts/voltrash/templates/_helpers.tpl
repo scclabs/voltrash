@@ -1,10 +1,10 @@
 {{/* Expand the name of the chart. */}}
-{{- define "volumetrash.name" -}}
+{{- define "voltrash.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/* Fully qualified app name, unique per release. */}}
-{{- define "volumetrash.fullname" -}}
+{{- define "voltrash.fullname" -}}
 {{- if .Values.fullnameOverride }}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
 {{- else }}
@@ -17,16 +17,16 @@
 {{- end }}
 {{- end }}
 
-{{- define "volumetrash.labels" -}}
+{{- define "voltrash.labels" -}}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-app.kubernetes.io/name: {{ include "volumetrash.name" . }}
+app.kubernetes.io/name: {{ include "voltrash.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 
-{{- define "volumetrash.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "volumetrash.name" . }}
+{{- define "voltrash.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "voltrash.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 control-plane: controller-manager
 {{- end }}

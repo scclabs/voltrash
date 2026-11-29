@@ -1,23 +1,23 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "volumetrash.fullname" . }}
+  name: {{ include "voltrash.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "volumetrash.labels" . | nindent 4 }}
+    {{- include "voltrash.labels" . | nindent 4 }}
     control-plane: controller-manager
 spec:
   replicas: {{ .Values.replicas }}
   selector:
     matchLabels:
-      {{- include "volumetrash.selectorLabels" . | nindent 6 }}
+      {{- include "voltrash.selectorLabels" . | nindent 6 }}
   # Only one manager may run without leader election, so replace it in place.
   strategy:
     type: Recreate
   template:
     metadata:
       labels:
-        {{- include "volumetrash.labels" . | nindent 8 }}
+        {{- include "voltrash.labels" . | nindent 8 }}
         control-plane: controller-manager
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
@@ -27,7 +27,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      serviceAccountName: {{ include "volumetrash.fullname" . }}
+      serviceAccountName: {{ include "voltrash.fullname" . }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:

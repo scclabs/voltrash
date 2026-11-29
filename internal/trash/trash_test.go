@@ -7,12 +7,11 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-
-	projectv1 "github.com/wutz/project/api/v1alpha1"
 )
 
 func testScheme(t *testing.T) *runtime.Scheme {
@@ -21,10 +20,21 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	if err := corev1.AddToScheme(s); err != nil {
 		t.Fatal(err)
 	}
-	if err := projectv1.AddToScheme(s); err != nil {
-		t.Fatal(err)
-	}
+	s.AddKnownTypeWithName(
+		schema.GroupVersionKind{Group: "workspace.scclabs.dev", Version: "v1alpha1", Kind: "Workspace"},
+		&unstructured.Unstructured{},
+	)
 	return s
+}
+
+func newWorkspaceObj(name, trashRetention string) *unstructured.Unstructured {
+	ws := &unstructured.Unstructured{}
+	ws.SetGroupVersionKind(workspaceGVK)
+	ws.SetName(name)
+	if trashRetention != "" {
+		ws.Object["spec"] = map[string]any{"trashRetention": trashRetention}
+	}
+	return ws
 }
 
 func TestIsTrashed(t *testing.T) {
@@ -35,10 +45,8 @@ func TestIsTrashed(t *testing.T) {
 	}{
 		{"nil labels", nil, false},
 		{"ignore label", map[string]string{LabelIgnore: "true"}, true},
-		{"legacy label", map[string]string{LabelLegacy: "true"}, true},
 		{"ignore label false", map[string]string{LabelIgnore: "false"}, false},
-		{"legacy label false", map[string]string{LabelLegacy: "false"}, false},
-		{"unrelated label", map[string]string{"app": "forge"}, false},
+		{"unrelated label", map[string]string{"app": "demo"}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -53,16 +61,18 @@ func TestExpireAt(t *testing.T) {
 	want := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
 	tests := []struct {
 		name        string
+		labels      map[string]string
 		annotations map[string]string
 		wantOK      bool
 	}{
-		{"valid RFC3339", map[string]string{AnnotationExpireAt: want.Format(time.RFC3339)}, true},
-		{"missing", nil, false},
-		{"malformed", map[string]string{AnnotationExpireAt: "tomorrow"}, false},
+		{"valid annotation RFC3339", nil, map[string]string{AnnotationExpireAt: want.Format(time.RFC3339)}, true},
+		{"valid label compact UTC", map[string]string{AnnotationExpireAt: want.Format(compactTimestampLayout)}, nil, true},
+		{"missing", nil, nil, false},
+		{"malformed", nil, map[string]string{AnnotationExpireAt: "tomorrow"}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Annotations: tt.annotations}}
+			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Labels: tt.labels, Annotations: tt.annotations}}
 			got, ok := ExpireAt(pvc)
 			if ok != tt.wantOK {
 				t.Fatalf("ExpireAt() ok = %v, want %v", ok, tt.wantOK)
@@ -74,80 +84,8 @@ func TestExpireAt(t *testing.T) {
 	}
 }
 
-func TestMigrateLegacy(t *testing.T) {
-	now := time.Now()
-	tests := []struct {
-		name            string
-		labels          map[string]string
-		annotations     map[string]string
-		wantLabels      map[string]string
-		wantAnnotations map[string]string
-	}{
-		{
-			name:            "migrate legacy label, trashed-at, and expire-at annotations",
-			labels:          map[string]string{LabelLegacy: "true", "app": "forge"},
-			annotations:     map[string]string{AnnotationLegacyTrashedAt: now.Format(time.RFC3339), AnnotationLegacyExpireAt: now.Add(time.Hour).Format(time.RFC3339)},
-			wantLabels:      map[string]string{LabelIgnore: "true", "app": "forge"},
-			wantAnnotations: map[string]string{AnnotationTrashedAt: now.Format(time.RFC3339), AnnotationExpireAt: now.Add(time.Hour).Format(time.RFC3339)},
-		},
-		{
-			name:            "migrate only legacy label",
-			labels:          map[string]string{LabelLegacy: "true", "app": "forge"},
-			annotations:     nil,
-			wantLabels:      map[string]string{LabelIgnore: "true", "app": "forge"},
-			wantAnnotations: map[string]string{},
-		},
-		{
-			name:            "migrate only legacy annotations",
-			labels:          map[string]string{"app": "forge"},
-			annotations:     map[string]string{AnnotationLegacyTrashedAt: now.Format(time.RFC3339)},
-			wantLabels:      map[string]string{"app": "forge"},
-			wantAnnotations: map[string]string{AnnotationTrashedAt: now.Format(time.RFC3339)},
-		},
-		{
-			name:            "volume without legacy items is left alone",
-			labels:          map[string]string{"app": "forge"},
-			annotations:     map[string]string{AnnotationExpireAt: now.Format(time.RFC3339)},
-			wantLabels:      map[string]string{"app": "forge"},
-			wantAnnotations: map[string]string{AnnotationExpireAt: now.Format(time.RFC3339)},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-				Name: "data", Namespace: "forge-demo", Labels: tt.labels, Annotations: tt.annotations,
-			}}
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(pvc.DeepCopy()).Build()
-			if err := MigrateLegacy(context.Background(), c, pvc); err != nil {
-				t.Fatal(err)
-			}
-			got := &corev1.PersistentVolumeClaim{}
-			if err := c.Get(context.Background(), client.ObjectKeyFromObject(pvc), got); err != nil {
-				t.Fatal(err)
-			}
-			if !sets.KeySet(got.Labels).Equal(sets.KeySet(tt.wantLabels)) {
-				t.Errorf("labels = %v, want keys %v", got.Labels, tt.wantLabels)
-			}
-			for k, v := range tt.wantLabels {
-				if got.Labels[k] != v {
-					t.Errorf("label %s = %q, want %q", k, got.Labels[k], v)
-				}
-			}
-			if !sets.KeySet(got.Annotations).Equal(sets.KeySet(tt.wantAnnotations)) {
-				t.Errorf("annotations = %v, want keys %v", got.Annotations, tt.wantAnnotations)
-			}
-			for k, v := range tt.wantAnnotations {
-				if got.Annotations[k] != v {
-					t.Errorf("annotation %s = %q, want %q", k, got.Annotations[k], v)
-				}
-			}
-		})
-	}
-}
-
 func TestRetention(t *testing.T) {
 	const platform = 7 * 24 * time.Hour
-	hour := metav1.Duration{Duration: time.Hour}
 
 	tests := []struct {
 		name    string
@@ -156,37 +94,46 @@ func TestRetention(t *testing.T) {
 		want    time.Duration
 	}{
 		{
-			name: "project retention overrides the platform default",
+			name: "workspace retention overrides the platform default",
 			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "forge-demo", Labels: map[string]string{LabelProject: "demo"}}},
-				&projectv1.Project{ObjectMeta: metav1.ObjectMeta{Name: "demo"}, Spec: projectv1.ProjectSpec{TrashRetention: &hour}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-demo", Labels: map[string]string{LabelWorkspace: "demo"}}},
+				newWorkspaceObj("demo", "1h0m0s"),
 			},
-			ns:   "forge-demo",
+			ns:   "ws-demo",
 			want: time.Hour,
 		},
 		{
-			name: "project without retention uses the platform default",
+			name: "legacy workspace label fallback works",
 			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "forge-demo", Labels: map[string]string{LabelProject: "demo"}}},
-				&projectv1.Project{ObjectMeta: metav1.ObjectMeta{Name: "demo"}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-demo", Labels: map[string]string{LabelLegacyWorkspace: "demo"}}},
+				newWorkspaceObj("demo", "2h"),
 			},
-			ns:   "forge-demo",
+			ns:   "ws-demo",
+			want: 2 * time.Hour,
+		},
+		{
+			name: "workspace without retention uses the platform default",
+			objects: []client.Object{
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-demo", Labels: map[string]string{LabelWorkspace: "demo"}}},
+				newWorkspaceObj("demo", ""),
+			},
+			ns:   "ws-demo",
 			want: platform,
 		},
 		{
-			name: "namespace without project label uses the platform default",
+			name: "namespace without workspace label uses the platform default",
 			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "forge-plain"}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-plain"}},
 			},
-			ns:   "forge-plain",
+			ns:   "ws-plain",
 			want: platform,
 		},
 		{
-			name: "missing project uses the platform default",
+			name: "missing workspace uses the platform default",
 			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "forge-gone", Labels: map[string]string{LabelProject: "gone"}}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-gone", Labels: map[string]string{LabelWorkspace: "gone"}}},
 			},
-			ns:   "forge-gone",
+			ns:   "ws-gone",
 			want: platform,
 		},
 		{
