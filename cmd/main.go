@@ -37,10 +37,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	projectv1 "github.com/wutz/project/api/v1alpha1"
-
-	"github.com/wutz/volumetrash/internal/config"
-	"github.com/wutz/volumetrash/internal/controller"
+	"github.com/scclabs/voltrash/internal/config"
+	"github.com/scclabs/voltrash/internal/controller"
 )
 
 var (
@@ -50,7 +48,6 @@ var (
 
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
-	utilruntime.Must(projectv1.AddToScheme(scheme))
 }
 
 func main() {
@@ -64,8 +61,8 @@ func main() {
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
-	flag.StringVar(&platformNamespace, "platform-namespace", "forgeai-system",
-		"The namespace of the platform ConfigMap that forgeai renders.")
+	flag.StringVar(&platformNamespace, "platform-namespace", "workspace-system",
+		"The namespace of the platform ConfigMap that workspace renders.")
 	flag.StringVar(&platformConfigMap, "platform-configmap", config.DefaultConfigMapName,
 		"The name of the platform ConfigMap. Only its trashRetention is read.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
@@ -116,7 +113,7 @@ func main() {
 		Metrics:                metricsServerOptions,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "volumetrash.wutz.dev",
+		LeaderElectionID:       "voltrash.scclabs.dev",
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")

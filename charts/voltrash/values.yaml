@@ -1,7 +1,7 @@
-# Default values for volumetrash.
+# Default values for voltrash.
 
 image:
-  repository: ghcr.io/wutz/volumetrash
+  repository: ghcr.io/scclabs/voltrash
   # Defaults to the chart appVersion.
   tag: ""
   pullPolicy: IfNotPresent
@@ -17,11 +17,11 @@ leaderElection: false
 # Extra arguments for the manager binary.
 extraArgs: []
 
-# The platform ConfigMap that forgeai renders. Only its trashRetention is read,
+# The platform ConfigMap that workspace renders. Only its trashRetention is read,
 # for volumes trashed without a project retention.
 platform:
-  namespace: forgeai-system
-  configMap: forgeai-platform
+  namespace: workspace-system
+  configMap: workspace-platform
 
 resources:
   requests:

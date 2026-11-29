@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	testNamespace = "forgeai-system"
+	testNamespace = "workspace-system"
 	testName      = DefaultConfigMapName
 )
 

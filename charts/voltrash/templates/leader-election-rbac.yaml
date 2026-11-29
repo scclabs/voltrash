@@ -2,10 +2,10 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ include "volumetrash.fullname" . }}-leader-election
+  name: {{ include "voltrash.fullname" . }}-leader-election
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "volumetrash.labels" . | nindent 4 }}
+    {{- include "voltrash.labels" . | nindent 4 }}
 rules:
 - apiGroups:
   - coordination.k8s.io
@@ -30,16 +30,16 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ include "volumetrash.fullname" . }}-leader-election
+  name: {{ include "voltrash.fullname" . }}-leader-election
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "volumetrash.labels" . | nindent 4 }}
+    {{- include "voltrash.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ include "volumetrash.fullname" . }}-leader-election
+  name: {{ include "voltrash.fullname" . }}-leader-election
 subjects:
   - kind: ServiceAccount
-    name: {{ include "volumetrash.fullname" . }}
+    name: {{ include "voltrash.fullname" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}

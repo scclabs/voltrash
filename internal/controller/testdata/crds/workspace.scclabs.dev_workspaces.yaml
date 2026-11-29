@@ -1,0 +1,698 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: workspaces.workspace.scclabs.dev
+spec:
+  group: workspace.scclabs.dev
+  names:
+    categories:
+    - workspace
+    kind: Workspace
+    listKind: WorkspaceList
+    plural: workspaces
+    shortNames:
+    - ws
+    singular: workspace
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.namespace
+      name: Namespace
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .spec.network.isolation
+      name: Isolation
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          Workspace is a tenant boundary: a labelled namespace with ResourceQuota,
+          LimitRange, network isolation, Kueue queues, shared storage and datasets.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of Workspace
+            properties:
+              computeQuotas:
+                description: |-
+                  computeQuotas declares per-accelerator logical guaranteed GPUs, borrowing limits,
+                  and lending limits in the shared compute cohort.
+                items:
+                  description: |-
+                    WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
+                    accelerator family inside the shared compute cohort.
+                  properties:
+                    borrowLimitGPUs:
+                      description: borrowLimitGPUs caps additional GPUs borrowed from
+                        the shared cohort (nil = unlimited, 0 = forbid borrowing).
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    gpuModel:
+                      description: gpuModel is the normalized accelerator family slug
+                        (e.g. "h800", "rtx-5090", "cpu").
+                      minLength: 1
+                      type: string
+                    guaranteedGPUs:
+                      description: guaranteedGPUs is the logical nominalQuota protected
+                        from eviction (0 = pure elastic).
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    lendingLimitGPUs:
+                      description: lendingLimitGPUs caps how many idle guaranteed
+                        GPUs may be lent out (nil = full lending, 0 = exclusive).
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    rdma:
+                      description: rdma distinguishes RDMA-capable fabric nodes from
+                        non-RDMA nodes.
+                      type: boolean
+                  required:
+                  - gpuModel
+                  type: object
+                type: array
+              deletionPolicy:
+                default: Retain
+                description: deletionPolicy defaults to Retain.
+                enum:
+                - Retain
+                - Delete
+                type: string
+              displayName:
+                description: displayName is shown in the UI.
+                type: string
+              namespace:
+                description: |-
+                  namespace explicitly selects the target Kubernetes Namespace name.
+                  Empty defaults to platform namespacePrefix + workspace name (1:1 by default).
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
+              network:
+                description: WorkspaceNetworkSpec configures network isolation and
+                  egress rules.
+                properties:
+                  denyInternet:
+                    description: |-
+                      denyInternet blocks egress outside the workspace (DNS and platform internal allowlists stay allowed).
+                      Equivalent to EgressMode=DenyAll when egressMode is AllowAll/empty.
+                    type: boolean
+                  egressAllowCIDRs:
+                    description: egressAllowCIDRs lists outbound IP/CIDR allowlist
+                      entries (applied when egressMode is Allowlist).
+                    items:
+                      type: string
+                    type: array
+                  egressAllowDomains:
+                    description: egressAllowDomains lists outbound DNS/wildcard patterns
+                      (enforced via CiliumNetworkPolicy toFQDNs).
+                    items:
+                      type: string
+                    type: array
+                  egressDenyCIDRs:
+                    description: egressDenyCIDRs lists outbound IP/CIDR blocklist
+                      entries (deny always overrides allow).
+                    items:
+                      type: string
+                    type: array
+                  egressMode:
+                    default: AllowAll
+                    description: 'egressMode controls outbound traffic: AllowAll (default),
+                      Allowlist, Blocklist, or DenyAll.'
+                    enum:
+                    - AllowAll
+                    - Allowlist
+                    - Blocklist
+                    - DenyAll
+                    type: string
+                  isolateCrossWorkspace:
+                    description: isolateCrossWorkspace blocks east-west traffic between
+                      distinct Workspaces (defaults to true when nil).
+                    type: boolean
+                  isolation:
+                    default: Isolated
+                    description: isolation defaults to Isolated.
+                    enum:
+                    - Isolated
+                    - None
+                    type: string
+                type: object
+              poolQuotas:
+                description: poolQuotas binds this workspace to one or more ResourcePools
+                  with pool-scoped quotas.
+                items:
+                  description: PoolQuota binds a Workspace to a specific ResourcePool
+                    with pool-scoped limits.
+                  properties:
+                    borrowingLimit:
+                      description: borrowingLimit limits how many extra GPUs this
+                        Workspace may borrow from the pool's Cohort.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    gpus:
+                      description: gpus is the GPU quota per GPU class for an Exclusive
+                        pool.
+                      items:
+                        description: GPUQuota is the number of GPUs of one class a
+                          Workspace may run at once.
+                        properties:
+                          class:
+                            description: class is the InstanceType GPU class, e.g.
+                              rtx-5090.
+                            minLength: 1
+                            type: string
+                          count:
+                            format: int32
+                            minimum: 0
+                            type: integer
+                        required:
+                        - class
+                        - count
+                        type: object
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - class
+                      x-kubernetes-list-type: map
+                    lendingLimit:
+                      description: lendingLimit limits how many unused nominal GPUs
+                        this Workspace may lend within the pool's Cohort.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    maxSandboxes:
+                      description: maxSandboxes is the maximum concurrent shared sandboxes
+                        in a Shared pool.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    pool:
+                      description: pool is the ResourcePool name (e.g. default, llm-exclusive,
+                        dev-shared).
+                      minLength: 1
+                      type: string
+                  required:
+                  - pool
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - pool
+                x-kubernetes-list-type: map
+              publicDatasets:
+                description: publicDatasets lists platform-defined read-only datasets
+                  projected into the workspace namespace.
+                items:
+                  description: |-
+                    PublicDatasetRef projects a platform-defined read-only dataset or base model
+                    volume descriptor into the workspace namespace.
+                  properties:
+                    mountPath:
+                      description: mountPath is an optional preferred mount path hint
+                        for workloads.
+                      type: string
+                    name:
+                      description: name is the platform dataset name defined in workspace-platform
+                        config.
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              quota:
+                description: |-
+                  WorkspaceQuota limits what a Workspace may run and store. Unset fields take
+                  platform defaults where applicable.
+                properties:
+                  cpu:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: cpu sets an explicit CPU request ceiling across the
+                      namespace.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  extendedResources:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: extendedResources sets explicit quotas on extra hardware
+                      resources (e.g. rdma/roce_gids).
+                    type: object
+                  gpus:
+                    description: |-
+                      gpus is the GPU quota per GPU class in the default ResourcePool when
+                      poolQuotas and computeQuotas are unset.
+                    items:
+                      description: GPUQuota is the number of GPUs of one class a Workspace
+                        may run at once.
+                      properties:
+                        class:
+                          description: class is the InstanceType GPU class, e.g. rtx-5090.
+                          minLength: 1
+                          type: string
+                        count:
+                          format: int32
+                          minimum: 0
+                          type: integer
+                      required:
+                      - class
+                      - count
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - class
+                    x-kubernetes-list-type: map
+                  maxPods:
+                    description: maxPods caps simultaneously running pods in the workspace
+                      namespace when pods is unset.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxStorageGiB:
+                    description: maxStorageGiB caps persistent and shared storage
+                      in GiB when storage is unset (0 means default/unlimited).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  memory:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: memory sets an explicit memory request ceiling across
+                      the namespace.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  pods:
+                    description: pods is the maximum number of pods.
+                    format: int32
+                    type: integer
+                  storage:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: storage is the total requested size of all volumes.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  storageClasses:
+                    description: storageClasses limits capacity and PVC count per
+                      StorageClass.
+                    items:
+                      description: StorageClassQuota limits storage capacity and PVC
+                        count for one StorageClass.
+                      properties:
+                        storage:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: storage is the total requested capacity for
+                            PVCs using this StorageClass.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        storageClassName:
+                          description: storageClassName is the Kubernetes StorageClass
+                            name.
+                          minLength: 1
+                          type: string
+                        volumes:
+                          description: volumes is the maximum number of PVCs using
+                            this StorageClass.
+                          format: int32
+                          minimum: 0
+                          type: integer
+                      required:
+                      - storageClassName
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - storageClassName
+                    x-kubernetes-list-type: map
+                  volumes:
+                    description: volumes is the maximum number of volumes (PVCs).
+                    format: int32
+                    type: integer
+                type: object
+              resourcePools:
+                description: |-
+                  resourcePools lists physical ResourcePool names this workspace may target
+                  (empty allows all Public pools and explicitly allowed Restricted pools).
+                items:
+                  type: string
+                type: array
+              sharedVolume:
+                description: sharedVolume configures the default RWX shared PersistentVolumeClaim
+                  in the workspace namespace.
+                properties:
+                  enabled:
+                    description: enabled overrides the platform default for provisioning
+                      the workspace-shared PVC.
+                    type: boolean
+                  size:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: size overrides the platform default shared volume
+                      size.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  storageClassName:
+                    description: storageClassName overrides the platform default RWX
+                      StorageClass.
+                    type: string
+                type: object
+              spot:
+                description: spot enables preemptible Spot workloads borrowing idle
+                  capacity from lending Exclusive pools.
+                properties:
+                  enabled:
+                    description: enabled allows workloads to submit to the workspace's
+                      spot LocalQueue.
+                    type: boolean
+                  gpus:
+                    description: gpus sets the maximum concurrent Spot GPUs per GPU
+                      class.
+                    items:
+                      description: GPUQuota is the number of GPUs of one class a Workspace
+                        may run at once.
+                      properties:
+                        class:
+                          description: class is the InstanceType GPU class, e.g. rtx-5090.
+                          minLength: 1
+                          type: string
+                        count:
+                          format: int32
+                          minimum: 0
+                          type: integer
+                      required:
+                      - class
+                      - count
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - class
+                    x-kubernetes-list-type: map
+                  maxQueueDuration:
+                    description: maxQueueDuration is the maximum waiting duration
+                      for a single Spot queueing attempt (1h to 12h).
+                    type: string
+                  maxRequeueCount:
+                    description: maxRequeueCount limits how many times a preempted
+                      or starved Spot workload may re-enter the queue (0 to 3).
+                    format: int32
+                    maximum: 3
+                    minimum: 0
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: spot.maxQueueDuration must be between 1h and 12h
+                  rule: '!has(self.maxQueueDuration) || (duration(self.maxQueueDuration)
+                    >= duration(''1h'') && duration(self.maxQueueDuration) <= duration(''12h''))'
+              spotQuota:
+                description: spotQuota configures opportunistic Spot queue caps and
+                  overflow tiers (ondemand/tidal/iaas-spot).
+                properties:
+                  allowIaaSSpot:
+                    description: allowIaaSSpot includes *-iaas-spot cloud spot ResourceFlavors
+                      at the tail of the waterfall.
+                    type: boolean
+                  allowTidal:
+                    description: allowTidal includes *-tidal ResourceFlavors in the
+                      Spot waterfall (defaults to true).
+                    type: boolean
+                  borrowLimitByFlavor:
+                    additionalProperties:
+                      format: int32
+                      type: integer
+                    description: 'borrowLimitByFlavor caps simultaneous Spot GPUs
+                      per hardware family key (e.g. "h800-rdma": 32).'
+                    type: object
+                  enabled:
+                    description: enabled controls whether the workspace receives a
+                      managed "spot" queue (defaults to true).
+                    type: boolean
+                type: object
+              storagePools:
+                description: |-
+                  storagePools lists Kubernetes StorageClassNames this workspace is allowed to use
+                  (empty allows all StorageClasses).
+                items:
+                  type: string
+                type: array
+              subQueues:
+                description: subQueues declares optional extra LocalQueue/ClusterQueue
+                  lanes inside the workspace.
+                items:
+                  description: |-
+                    WorkspaceSubQueue declares an optional extra LocalQueue/ClusterQueue lane
+                    inside a Workspace beyond the built-in queues.
+                  properties:
+                    borrowLimitByFlavor:
+                      additionalProperties:
+                        format: int32
+                        type: integer
+                      description: 'borrowLimitByFlavor caps borrowed GPUs per hardware
+                        family key (e.g. "h800-rdma": 4).'
+                      type: object
+                    displayName:
+                      description: displayName is an optional human-readable label.
+                      type: string
+                    name:
+                      description: name is the Kueue LocalQueue name inside the workspace
+                        namespace (must not be "ondemand" or "spot").
+                      minLength: 1
+                      type: string
+                    queueClass:
+                      default: OnDemand
+                      description: queueClass selects "OnDemand" (default) or "Spot".
+                      enum:
+                      - OnDemand
+                      - Spot
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              suspend:
+                description: |-
+                  suspend freezes workloads in the workspace (pods=0 in ResourceQuota and Hold
+                  stopPolicy on Kueue ClusterQueues) without deleting persistent storage.
+                type: boolean
+              trashRetention:
+                description: |-
+                  trashRetention is how long deleted volumes are kept before they are
+                  purged, unless a volume sets its own expiry. Defaults to the platform setting.
+                type: string
+            type: object
+          status:
+            description: status defines the observed state of Workspace
+            properties:
+              allocatedGPUs:
+                additionalProperties:
+                  format: int32
+                  type: integer
+                description: allocatedGPUs tracks active non-Spot GPU allocations
+                  per hardware family key.
+                type: object
+              clusterQueue:
+                description: clusterQueue is the default Kueue ClusterQueue enforcing
+                  the GPU quota.
+                type: string
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              datasets:
+                description: datasets lists the public dataset descriptors projected
+                  into this workspace.
+                items:
+                  type: string
+                type: array
+              localQueue:
+                description: localQueue is the default queue jobs in the namespace
+                  submit to.
+                type: string
+              namespace:
+                description: namespace backing the workspace.
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                description: phase is Pending | Running | Suspended | Failed.
+                type: string
+              queues:
+                description: queues lists all Kueue LocalQueues provisioned for this
+                  workspace.
+                items:
+                  description: QueueStatus reports one Kueue LocalQueue available
+                    inside the workspace namespace.
+                  properties:
+                    admittedGPU:
+                      description: admittedGPU is the total GPU count reserved by
+                        admitted workloads.
+                      format: int32
+                      type: integer
+                    allowedWorkloads:
+                      description: allowedWorkloads lists permitted workload kinds
+                        on this queue.
+                      items:
+                        description: WorkloadKind identifies a category of AI workload
+                          permitted on a ResourcePool.
+                        enum:
+                        - Sandbox
+                        - TrainJob
+                        - Inference
+                        type: string
+                      type: array
+                    clusterQueue:
+                      description: clusterQueue is the backing Kueue ClusterQueue
+                        name.
+                      type: string
+                    mode:
+                      description: mode is Exclusive or Shared.
+                      enum:
+                      - Exclusive
+                      - Shared
+                      type: string
+                    name:
+                      description: name is the LocalQueue name inside the workspace
+                        namespace.
+                      type: string
+                    pendingJobs:
+                      description: pendingJobs counts waiting workloads on this queue.
+                      format: int32
+                      type: integer
+                    pool:
+                      description: pool is the backing ResourcePool name (empty for
+                        cohort/spot queues).
+                      type: string
+                    queueClass:
+                      description: queueClass distinguishes "OnDemand" from "Spot".
+                      type: string
+                    runningJobs:
+                      description: runningJobs counts currently admitted workloads
+                        on this queue.
+                      format: int32
+                      type: integer
+                    spot:
+                      description: spot marks a preemptible Spot queue.
+                      type: boolean
+                    state:
+                      description: state is Open | Closed | Suspended as projected
+                        from Kueue.
+                      type: string
+                  required:
+                  - clusterQueue
+                  - name
+                  type: object
+                type: array
+              sharedVolume:
+                description: sharedVolume is the name of the provisioned RWX shared
+                  PVC, if enabled.
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: workspace name must be a DNS label of at most 40 characters
+          rule: self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name)
+            <= 40
+    served: true
+    storage: true
+    subresources:
+      status: {}

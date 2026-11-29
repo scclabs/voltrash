@@ -2,10 +2,10 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ include "volumetrash.fullname" . }}-platform
+  name: {{ include "voltrash.fullname" . }}-platform
   namespace: {{ .Values.platform.namespace }}
   labels:
-    {{- include "volumetrash.labels" . | nindent 4 }}
+    {{- include "voltrash.labels" . | nindent 4 }}
 rules:
 - apiGroups:
   - ""
@@ -19,15 +19,15 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ include "volumetrash.fullname" . }}-platform
+  name: {{ include "voltrash.fullname" . }}-platform
   namespace: {{ .Values.platform.namespace }}
   labels:
-    {{- include "volumetrash.labels" . | nindent 4 }}
+    {{- include "voltrash.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ include "volumetrash.fullname" . }}-platform
+  name: {{ include "voltrash.fullname" . }}-platform
 subjects:
   - kind: ServiceAccount
-    name: {{ include "volumetrash.fullname" . }}
+    name: {{ include "voltrash.fullname" . }}
     namespace: {{ .Release.Namespace }}

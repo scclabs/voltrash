@@ -1,9 +1,9 @@
 apiVersion: v2
-name: volumetrash
+name: voltrash
 description: Kubernetes operator that purges trashed project volumes once their retention has passed
-home: https://github.com/wutz/volumetrash
+home: https://github.com/scclabs/voltrash
 sources:
-  - https://github.com/wutz/volumetrash
+  - https://github.com/scclabs/voltrash
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

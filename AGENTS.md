@@ -1,4 +1,4 @@
-# volumetrash - AI Agent Guide
+# voltrash - AI Agent Guide
 
 ## Project Structure
 

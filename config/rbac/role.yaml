@@ -25,9 +25,9 @@ rules:
   - update
   - watch
 - apiGroups:
-  - project.wutz.dev
+  - workspace.scclabs.dev
   resources:
-  - projects
+  - workspaces
   verbs:
   - get
   - list

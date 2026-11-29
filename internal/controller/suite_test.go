@@ -18,13 +18,9 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -40,9 +36,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	projectv1 "github.com/wutz/project/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	"github.com/wutz/volumetrash/internal/config"
+	"github.com/scclabs/voltrash/internal/config"
 )
 
 // These tests use Ginkgo (BDD-style Go testing framework). Refer to
@@ -51,15 +48,14 @@ import (
 // projectModule is the module of the project operator. It owns the Project CRD,
 // which the operator reads for each project's trash retention. Its reconcilers
 // are not run here.
-const projectModule = "github.com/wutz/project"
 
-// platformNamespace holds the platform ConfigMap that forgeai renders.
-const platformNamespace = "forgeai-system"
+// platformNamespace holds the platform ConfigMap that workspace renders.
+const platformNamespace = "workspace-system"
 
-// testPlatformConfig is the forgeai platform config; the operator reads only its
+// testPlatformConfig is the workspace platform config; the operator reads only its
 // trashRetention, and the other keys are present to show they are ignored.
 const testPlatformConfig = `
-namespacePrefix: forge-
+namespacePrefix: ws-
 storageTypes:
   shared: {storageClass: shared}
 defaultStorageType: shared
@@ -87,10 +83,7 @@ var _ = BeforeSuite(func() {
 
 	var err error
 	Expect(corev1.AddToScheme(scheme.Scheme)).To(Succeed())
-	Expect(projectv1.AddToScheme(scheme.Scheme)).To(Succeed())
-
-	crdDir, err := projectCRDDir()
-	Expect(err).NotTo(HaveOccurred())
+	crdDir := filepath.Join("testdata", "crds")
 
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
@@ -119,16 +112,20 @@ var _ = BeforeSuite(func() {
 		ObjectMeta: metav1.ObjectMeta{Name: config.DefaultConfigMapName, Namespace: platformNamespace},
 		Data:       map[string]string{"config.yaml": testPlatformConfig},
 	})).To(Succeed())
-	Expect(k8sClient.Create(ctx, &projectv1.Project{
-		ObjectMeta: metav1.ObjectMeta{Name: "demo"},
-		Spec:       projectv1.ProjectSpec{TrashRetention: &metav1.Duration{Duration: time.Hour}},
-	})).To(Succeed())
+	ws := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "workspace.scclabs.dev/v1alpha1",
+		"kind":       "Workspace",
+		"metadata":   map[string]any{"name": "demo"},
+		"spec":       map[string]any{"trashRetention": "1h"},
+	}}
+	ws.SetGroupVersionKind(schema.GroupVersionKind{Group: "workspace.scclabs.dev", Version: "v1alpha1", Kind: "Workspace"})
+	Expect(k8sClient.Create(ctx, ws)).To(Succeed())
 	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-		Name: "forge-demo", Labels: map[string]string{"project.wutz.dev/project": "demo"},
+		Name: "ws-demo", Labels: map[string]string{"workspace.scclabs.dev/name": "demo"},
 	}})).To(Succeed())
-	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "forge-plain"}})).To(Succeed())
+	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-plain"}})).To(Succeed())
 	// Pods need the default ServiceAccount, which no controller creates in envtest.
-	Expect(k8sClient.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "forge-plain"}})).To(Succeed())
+	Expect(k8sClient.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "ws-plain"}})).To(Succeed())
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme.Scheme,
@@ -152,15 +149,6 @@ var _ = AfterSuite(func() {
 	err := testEnv.Stop()
 	Expect(err).NotTo(HaveOccurred())
 })
-
-// projectCRDDir returns the CRD directory of the project module this build depends on.
-func projectCRDDir() (string, error) {
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", projectModule).Output()
-	if err != nil {
-		return "", fmt.Errorf("locate %s: %w", projectModule, err)
-	}
-	return filepath.Join(strings.TrimSpace(string(out)), "config", "crd", "bases"), nil
-}
 
 // getFirstFoundEnvTestBinaryDir locates the first binary in the specified path.
 // ENVTEST-based tests depend on specific binaries, usually located in paths set by

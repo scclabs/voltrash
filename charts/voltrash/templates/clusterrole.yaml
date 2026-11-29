@@ -1,9 +1,9 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "volumetrash.fullname" . }}
+  name: {{ include "voltrash.fullname" . }}
   labels:
-    {{- include "volumetrash.labels" . | nindent 4 }}
+    {{- include "voltrash.labels" . | nindent 4 }}
 rules:
 - apiGroups:
   - ""
@@ -26,9 +26,9 @@ rules:
   - update
   - watch
 - apiGroups:
-  - project.wutz.dev
+  - workspace.scclabs.dev
   resources:
-  - projects
+  - workspaces
   verbs:
   - get
   - list

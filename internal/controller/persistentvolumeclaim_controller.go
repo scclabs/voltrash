@@ -32,8 +32,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"github.com/wutz/volumetrash/internal/config"
-	"github.com/wutz/volumetrash/internal/trash"
+	"github.com/scclabs/voltrash/internal/config"
+	"github.com/scclabs/voltrash/internal/trash"
 )
 
 // PersistentVolumeClaimReconciler purges volumes from the trash once they
@@ -49,7 +49,7 @@ type PersistentVolumeClaimReconciler struct {
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
-// +kubebuilder:rbac:groups=project.wutz.dev,resources=projects,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch
 
 func (r *PersistentVolumeClaimReconciler) now() time.Time {
 	if r.Now != nil {
@@ -74,10 +74,6 @@ func (r *PersistentVolumeClaimReconciler) Reconcile(ctx context.Context, req ctr
 	pvc := &corev1.PersistentVolumeClaim{}
 	if err := r.Get(ctx, req.NamespacedName, pvc); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
-	}
-	// Until this label moves, the file server would serve the trashed volume.
-	if err := trash.MigrateLegacy(ctx, r.Client, pvc); err != nil {
-		return ctrl.Result{}, err
 	}
 	if !trash.InTrash(pvc) || !pvc.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil

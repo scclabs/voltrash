@@ -29,7 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/wutz/volumetrash/internal/trash"
+	"github.com/scclabs/voltrash/internal/trash"
 )
 
 const (
@@ -69,7 +69,7 @@ func isPurged(ns, name string) bool {
 	return err == nil && !pvc.DeletionTimestamp.IsZero()
 }
 
-// markTrashed trashes a volume the way forgeai does: the ignore label, and the
+// markTrashed trashes a volume the way workspace does: the ignore label, and the
 // expiry annotation when expire is not zero.
 func markTrashed(ns, name string, expire time.Time) {
 	pvc := readPVC(ns, name)
@@ -89,46 +89,32 @@ func markTrashed(ns, name string, expire time.Time) {
 
 var _ = Describe("volume trash", Ordered, func() {
 	It("purges an expired volume and keeps one that has not expired", func() {
-		Expect(k8sClient.Create(ctx, newPVC("forge-demo", "keep"))).To(Succeed())
-		Expect(k8sClient.Create(ctx, newPVC("forge-demo", "scratch"))).To(Succeed())
-		markTrashed("forge-demo", "keep", time.Now().Add(time.Hour))
-		markTrashed("forge-demo", "scratch", time.Now().Add(time.Second))
+		Expect(k8sClient.Create(ctx, newPVC("ws-demo", "keep"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, newPVC("ws-demo", "scratch"))).To(Succeed())
+		markTrashed("ws-demo", "keep", time.Now().Add(time.Hour))
+		markTrashed("ws-demo", "scratch", time.Now().Add(time.Second))
 
-		Eventually(func() bool { return isPurged("forge-demo", "scratch") }, timeout, interval).Should(BeTrue())
-		Consistently(func() bool { return isPurged("forge-demo", "keep") }, 2*time.Second, interval).Should(BeFalse())
+		Eventually(func() bool { return isPurged("ws-demo", "scratch") }, timeout, interval).Should(BeTrue())
+		Consistently(func() bool { return isPurged("ws-demo", "keep") }, 2*time.Second, interval).Should(BeFalse())
 	})
 
 	It("gives a volume trashed without an expiry its project's retention", func() {
-		Expect(k8sClient.Create(ctx, newPVC("forge-demo", "labelled"))).To(Succeed())
-		markTrashed("forge-demo", "labelled", time.Time{})
+		Expect(k8sClient.Create(ctx, newPVC("ws-demo", "labelled"))).To(Succeed())
+		markTrashed("ws-demo", "labelled", time.Time{})
 
 		// The project sets a one hour retention, so the purge is an hour away.
 		Eventually(func() time.Time {
-			t, _ := trash.ExpireAt(readPVC("forge-demo", "labelled"))
+			t, _ := trash.ExpireAt(readPVC("ws-demo", "labelled"))
 			return t
 		}, timeout, interval).Should(BeTemporally("~", time.Now().Add(time.Hour), 5*time.Minute))
-		Expect(readPVC("forge-demo", "labelled").Annotations).To(HaveKey(trash.AnnotationTrashedAt))
-		Consistently(func() bool { return isPurged("forge-demo", "labelled") }, time.Second, interval).Should(BeFalse())
-	})
-
-	It("moves the legacy trash label to the ignore label", func() {
-		pvc := newPVC("forge-plain", "old")
-		pvc.Labels = map[string]string{trash.LabelLegacy: "true"}
-		pvc.Annotations = map[string]string{trash.AnnotationExpireAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
-		Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
-
-		Eventually(func() map[string]string {
-			return readPVC("forge-plain", "old").Labels
-		}, timeout, interval).Should(And(
-			HaveKeyWithValue(trash.LabelIgnore, "true"),
-			Not(HaveKey(trash.LabelLegacy)),
-		))
+		Expect(readPVC("ws-demo", "labelled").Annotations).To(HaveKey(trash.AnnotationTrashedAt))
+		Consistently(func() bool { return isPurged("ws-demo", "labelled") }, time.Second, interval).Should(BeFalse())
 	})
 
 	It("postpones the purge while a pod still mounts the volume", func() {
-		Expect(k8sClient.Create(ctx, newPVC("forge-plain", "busy"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, newPVC("ws-plain", "busy"))).To(Succeed())
 		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "forge-plain"},
+			ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "ws-plain"},
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{{Name: "c", Image: "busybox"}},
 				Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
@@ -140,12 +126,12 @@ var _ = Describe("volume trash", Ordered, func() {
 		pod.Status.Phase = corev1.PodRunning
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 
-		markTrashed("forge-plain", "busy", time.Now().Add(time.Second))
-		Consistently(func() bool { return isPurged("forge-plain", "busy") }, 3*time.Second, interval).Should(BeFalse())
+		markTrashed("ws-plain", "busy", time.Now().Add(time.Second))
+		Consistently(func() bool { return isPurged("ws-plain", "busy") }, 3*time.Second, interval).Should(BeFalse())
 
 		// The finished pod wakes the postponed purge; no timer is needed.
 		pod.Status.Phase = corev1.PodSucceeded
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
-		Eventually(func() bool { return isPurged("forge-plain", "busy") }, timeout, interval).Should(BeTrue())
+		Eventually(func() bool { return isPurged("ws-plain", "busy") }, timeout, interval).Should(BeTrue())
 	})
 })
