@@ -39,7 +39,7 @@ helm install voltrash oci://ghcr.io/scclabs/charts/voltrash --version 0.3.0 \
   --set platform.namespace=workspace-system
 ```
 
-若通过 `kubeport` Umbrella Chart（`charts/kp-cluster`）统一部署于同一命名空间，保持 `platform.namespace` 为空即可自动使用 `.Release.Namespace`。
+若通过 `kubeport` Umbrella Chart（`charts/kubeport`）统一部署于同一命名空间，保持 `platform.namespace` 为空即可自动使用 `.Release.Namespace`。
 
 核心 Values 参数：
 
