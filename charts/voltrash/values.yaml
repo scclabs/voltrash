@@ -23,6 +23,18 @@ platform:
   namespace: ""
   configMap: workspace-platform
 
+# A ValidatingAdmissionPolicy (Kubernetes 1.30+) that rejects pods and workloads
+# mounting a PVC labelled voltrash.scclabs.dev/trash=true. Pods already running
+# before the volume was trashed are unaffected and keep delaying the purge.
+admissionPolicy:
+  enabled: true
+  # Deny, Warn and/or Audit. Use [Warn, Audit] for a dry run.
+  validationActions: [Deny]
+  # Fail rejects requests the policy cannot evaluate; Ignore lets them through.
+  failurePolicy: Fail
+  # Limits the policy to matching namespaces; empty matches all.
+  namespaceSelector: {}
+
 resources:
   requests:
     cpu: 10m

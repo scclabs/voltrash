@@ -4,12 +4,11 @@ Kubernetes 存储回收站算子，在已移入回收站的持久卷声明（PVC
 
 ## 工作原理
 
-当 PVC 携带 `fileserver.scclabs.dev/ignore=true` 标签时即处于回收站中，`fileserver` 不会对外提供该卷访问：
+当 PVC 携带 `voltrash.scclabs.dev/trash=true` 标签时即处于回收站中；去掉该标签即恢复：
 
 | 字段 | 含义 |
 | --- | --- |
-| label `fileserver.scclabs.dev/ignore=true` | 标记该 PVC 处于回收站状态。 |
-| label `voltrash.scclabs.dev/trash=true` | 历史回收标签（拆分前兼容），控制器会自动迁移为 `fileserver.scclabs.dev/ignore=true`。 |
+| label `voltrash.scclabs.dev/trash=true` | 标记该 PVC 处于回收站状态。 |
 | annotation `voltrash.scclabs.dev/trashed-at` | 移入回收站的时间戳（RFC3339）。 |
 | annotation `voltrash.scclabs.dev/expire-at` | 预计清理过期时间戳（RFC3339）。 |
 
@@ -49,8 +48,23 @@ helm install voltrash oci://ghcr.io/scclabs/charts/voltrash --version 0.3.0 \
 | `platform.configMap` | `workspace-platform` | 平台 ConfigMap 名称 |
 | `leaderElection` | `false` | 多副本部署时启用 Leader 选举 |
 | `image.tag` | Chart `appVersion` | 控制器镜像版本标签 |
+| `admissionPolicy.enabled` | `true` | 下发 ValidatingAdmissionPolicy，拒绝新建 Pod 与工作负载挂载回收站 PVC（需 Kubernetes 1.30+） |
+| `admissionPolicy.validationActions` | `[Deny]` | 策略动作，可用 `[Warn, Audit]` 做干跑 |
+| `admissionPolicy.failurePolicy` | `Fail` | 策略无法评估时的行为 |
+| `admissionPolicy.namespaceSelector` | `{}` | 限制策略生效的命名空间，空为全部 |
 
 控制器需要集群级 `ClusterRole` 访问 `PersistentVolumeClaim`、`Pod`、`Namespace` 与 `Workspace`，并在 `platform.namespace` 命名空间拥有只读目标 ConfigMap 的最小权限。
+
+### 阻止挂载回收站 PVC
+
+默认随 Chart 下发一条 `ValidatingAdmissionPolicy`（`admissionPolicy.enabled`）：
+
+- 拦截 `Pod` 的 `CREATE`（兜底覆盖所有控制器创建的 Pod），以及 `Deployment`、`StatefulSet`、`DaemonSet`、`Job`、`CronJob` 的 `CREATE` 与 `UPDATE`（`kubectl apply` 时立即报错）。
+- 参数来源是请求所在命名空间内带 `voltrash.scclabs.dev/trash=true` 标签的 PVC；命名空间内没有回收站 PVC 时直接放行。
+- 工作负载更新时，仅当新引入对回收站 PVC 的引用才拒绝；移入回收站之前已引用该卷的存量工作负载仍可编辑（例如移除该卷引用）。
+- 策略不驱逐已在运行的 Pod，这类 Pod 仍按占用保护逻辑延后清理；但扩容、滚动更新或重建产生的新 Pod 会被拒绝，需先恢复 PVC 或移除引用。
+
+集群版本低于 1.30 时设置 `admissionPolicy.enabled=false`。
 
 ## 开发与校验
 

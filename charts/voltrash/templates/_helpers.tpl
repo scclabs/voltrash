@@ -30,3 +30,8 @@ app.kubernetes.io/name: {{ include "voltrash.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 control-plane: controller-manager
 {{- end }}
+
+{{/* The label marking a trashed PVC; must match trash.LabelTrash. */}}
+{{- define "voltrash.trashLabel" -}}
+voltrash.scclabs.dev/trash
+{{- end }}

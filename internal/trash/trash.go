@@ -16,9 +16,9 @@ import (
 )
 
 const (
-	// LabelIgnore marks a volume in the trash. The FileServer operator does not
-	// serve volumes with this label. Set to "true" when a volume is trashed.
-	LabelIgnore = "fileserver.scclabs.dev/ignore"
+	// LabelTrash marks a volume in the trash. Set to "true" when a volume is
+	// trashed; removing it restores the volume.
+	LabelTrash = "voltrash.scclabs.dev/trash"
 
 	// LabelWorkspace names the Workspace owning a namespace.
 	LabelWorkspace = "workspace.scclabs.dev/name"
@@ -43,7 +43,7 @@ var workspaceGVK = schema.GroupVersionKind{
 
 // IsTrashed reports whether the labels mark a volume as trashed.
 func IsTrashed(labels map[string]string) bool {
-	return labels[LabelIgnore] == literalTrue
+	return labels[LabelTrash] == literalTrue
 }
 
 // InTrash reports whether a PersistentVolumeClaim is marked as trashed.
