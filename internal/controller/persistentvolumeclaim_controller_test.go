@@ -69,7 +69,7 @@ func isPurged(ns, name string) bool {
 	return err == nil && !pvc.DeletionTimestamp.IsZero()
 }
 
-// markTrashed trashes a volume the way workspace does: the ignore label, and the
+// markTrashed trashes a volume the way workspace does: the trash label, and the
 // expiry annotation when expire is not zero.
 func markTrashed(ns, name string, expire time.Time) {
 	pvc := readPVC(ns, name)
@@ -77,7 +77,7 @@ func markTrashed(ns, name string, expire time.Time) {
 	if pvc.Labels == nil {
 		pvc.Labels = map[string]string{}
 	}
-	pvc.Labels[trash.LabelIgnore] = "true"
+	pvc.Labels[trash.LabelTrash] = "true"
 	if !expire.IsZero() {
 		if pvc.Annotations == nil {
 			pvc.Annotations = map[string]string{}

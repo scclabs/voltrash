@@ -44,8 +44,8 @@ func TestIsTrashed(t *testing.T) {
 		want   bool
 	}{
 		{"nil labels", nil, false},
-		{"ignore label", map[string]string{LabelIgnore: "true"}, true},
-		{"ignore label false", map[string]string{LabelIgnore: "false"}, false},
+		{"trash label", map[string]string{LabelTrash: "true"}, true},
+		{"trash label false", map[string]string{LabelTrash: "false"}, false},
 		{"unrelated label", map[string]string{"app": "demo"}, false},
 	}
 	for _, tt := range tests {

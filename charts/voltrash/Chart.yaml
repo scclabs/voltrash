@@ -5,8 +5,8 @@ home: https://github.com/scclabs/voltrash
 sources:
   - https://github.com/scclabs/voltrash
 type: application
-version: 0.3.0
-appVersion: "0.3.0"
+version: 0.4.0
+appVersion: "0.4.0"
 keywords:
   - kubernetes
   - operator
