@@ -83,7 +83,7 @@ docker-push: ## Push the manager image.
 
 HELM ?= helm
 CHART_DIR ?= charts/voltrash
-CHART_VERSION ?= 0.1.0
+CHART_VERSION ?= 0.4.0
 CHART_REPO ?= oci://ghcr.io/scclabs/charts
 
 .PHONY: helm-lint
