@@ -33,7 +33,7 @@ Kubernetes 存储回收站算子，在已移入回收站的持久卷声明（PVC
 算子需配合集群内的 `Workspace` CRD（`workspace.scclabs.dev`）协同运行：
 
 ```bash
-helm install voltrash oci://ghcr.io/scclabs/charts/voltrash --version 0.3.0 \
+helm install voltrash oci://ghcr.io/scclabs/charts/voltrash --version 0.4.0 \
   --namespace voltrash-system --create-namespace \
   --set platform.namespace=workspace-system
 ```
