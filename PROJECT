@@ -9,6 +9,14 @@ layout:
 projectName: voltrash
 repo: github.com/scclabs/voltrash
 resources:
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: scclabs.dev
+  kind: TrashedVolume
+  path: github.com/scclabs/voltrash/api/v1alpha1
+  version: v1alpha1
 - controller: true
   core: true
   group: core

@@ -18,22 +18,10 @@ leaderElection: false
 extraArgs: []
 
 # The platform ConfigMap that workspace renders. Only its trashRetention is read,
-# for volumes trashed without a project retention. Empty namespace defaults to .Release.Namespace.
+# for volumes trashed without a Workspace retention. Empty namespace defaults to .Release.Namespace.
 platform:
   namespace: ""
   configMap: workspace-platform
-
-# A ValidatingAdmissionPolicy (Kubernetes 1.30+) that rejects pods and workloads
-# mounting a PVC labelled voltrash.scclabs.dev/trash=true. Pods already running
-# before the volume was trashed are unaffected and keep delaying the purge.
-admissionPolicy:
-  enabled: true
-  # Deny, Warn and/or Audit. Use [Warn, Audit] for a dry run.
-  validationActions: [Deny]
-  # Fail rejects requests the policy cannot evaluate; Ignore lets them through.
-  failurePolicy: Fail
-  # Limits the policy to matching namespaces; empty matches all.
-  namespaceSelector: {}
 
 resources:
   requests:

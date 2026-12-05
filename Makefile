@@ -34,6 +34,8 @@ help: ## Display this help.
 .PHONY: manifests
 manifests: controller-gen ## Generate the CRD and RBAC from the markers.
 	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd paths="./..." output:crd:artifacts:config=config/crd/bases output:rbac:artifacts:config=config/rbac
+	mkdir -p $(CHART_DIR)/crds
+	cp config/crd/bases/*.yaml $(CHART_DIR)/crds/
 
 .PHONY: generate
 generate: controller-gen ## Generate the DeepCopy methods.
@@ -83,7 +85,7 @@ docker-push: ## Push the manager image.
 
 HELM ?= helm
 CHART_DIR ?= charts/voltrash
-CHART_VERSION ?= 0.4.0
+CHART_VERSION ?= 0.5.0
 CHART_REPO ?= oci://ghcr.io/scclabs/charts
 
 .PHONY: helm-lint

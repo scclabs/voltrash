@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command manager runs the volume trash operator: it purges trashed volumes
-// (PersistentVolumeClaims) once their expiry has passed.
+// Command manager runs the volume trash operator: it protects Bound
+// PersistentVolumes with Retain and manages trashed volumes until restoration
+// or expiry.
 package main
 
 import (
@@ -37,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
 	"github.com/scclabs/voltrash/internal/config"
 	"github.com/scclabs/voltrash/internal/controller"
 )
@@ -48,6 +50,7 @@ var (
 
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(voltrashv1alpha1.AddToScheme(scheme))
 }
 
 func main() {
@@ -120,11 +123,18 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := (&controller.PersistentVolumeClaimReconciler{
+	if err := (&controller.ProtectReconciler{
 		Client: mgr.GetClient(),
-		Config: &config.Loader{Reader: mgr.GetAPIReader(), Namespace: platformNamespace, Name: platformConfigMap},
 	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "volume-trash")
+		setupLog.Error(err, "Failed to create controller", "controller", "voltrash-protect")
+		os.Exit(1)
+	}
+	if err := (&controller.TrashReconciler{
+		Client:   mgr.GetClient(),
+		Config:   &config.Loader{Reader: mgr.GetAPIReader(), Namespace: platformNamespace, Name: platformConfigMap},
+		Recorder: mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "voltrash-trash")
 		os.Exit(1)
 	}
 

@@ -1,0 +1,562 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"slices"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
+	"github.com/scclabs/voltrash/internal/config"
+	"github.com/scclabs/voltrash/internal/trash"
+)
+
+// abandonedClaimUID stands in for the deleted claim's UID on PVs trashed before
+// it was recorded; any UID no live claim has makes the PV Released.
+const abandonedClaimUID types.UID = "00000000-0000-0000-0000-000000000000"
+
+const (
+	eventReasonRestoreConflict = "RestoreConflict"
+	eventReasonRestoreInvalid  = "RestoreInvalid"
+	eventActionRestore         = "Restore"
+)
+
+// TrashReconciler manages the lifecycle of Released managed PersistentVolumes:
+// intake into trash, creating a one-shot TrashedVolume view, restoring on user
+// request, and releasing expired volumes back to their original reclaim policy.
+type TrashReconciler struct {
+	client.Client
+	Config   *config.Loader
+	Recorder events.EventRecorder
+	Now      func() time.Time
+}
+
+// +kubebuilder:rbac:groups=voltrash.scclabs.dev,resources=trashedvolumes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+
+func (r *TrashReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *TrashReconciler) retention(ctx context.Context, ns string) (time.Duration, error) {
+	cfg, err := r.Config.Get(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return trash.Retention(ctx, r.Client, ns, cfg.TrashRetention.Duration)
+}
+
+func (r *TrashReconciler) recordEvent(regarding, related client.Object, eventType, reason, action, note string, args ...any) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(regarding, related, eventType, reason, action, note, args...)
+}
+
+// Reconcile drives intake, view creation, restoration, and expiry for a managed PV.
+func (r *TrashReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	res, err := r.reconcile(ctx, req)
+	if apierrors.IsConflict(err) {
+		// A stale cached object; the newer version triggers another pass.
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	return res, err
+}
+
+func (r *TrashReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	pv := &corev1.PersistentVolume{}
+	if err := r.Get(ctx, req.NamespacedName, pv); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !trash.IsManaged(pv.Labels) || !pv.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
+	// A trashed PV that became Bound has finished restoring: delete the
+	// TrashedVolume first (crash-safe) and clear trash markers while keeping
+	// Retain protection active for future deletions.
+	if pv.Status.Phase == corev1.VolumeBound {
+		if !trash.IsTrashed(pv.Labels) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, r.finishRestore(ctx, pv)
+	}
+
+	if pv.Spec.ClaimRef == nil {
+		return ctrl.Result{}, nil
+	}
+	if pv.Status.Phase != corev1.VolumeReleased && (pv.Status.Phase != corev1.VolumeAvailable || !trash.IsTrashed(pv.Labels)) {
+		return ctrl.Result{}, nil
+	}
+
+	if pv.Status.Phase == corev1.VolumeReleased && !trash.IsTrashed(pv.Labels) {
+		if err := r.intakePV(ctx, pv); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	if pv.Status.Phase == corev1.VolumeReleased && pv.Annotations[trash.AnnotationTrashedVolume] == "" {
+		if err := r.ensureTrashedVolumeOnce(ctx, pv); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	tv, err := r.getTrashedVolume(ctx, pv)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if tv != nil && tv.Spec.Restore {
+		return r.reconcileRestore(ctx, pv, tv)
+	}
+	if pv.Status.Phase == corev1.VolumeAvailable {
+		// The restore was abandoned (its TrashedVolume is gone, e.g. with the
+		// namespace) while the PV was reserved for the target claim name.
+		return ctrl.Result{}, r.releaseAbandonedRestore(ctx, pv)
+	}
+
+	return r.reconcileExpiry(ctx, pv, tv)
+}
+
+func (r *TrashReconciler) intakePV(ctx context.Context, pv *corev1.PersistentVolume) error {
+	log := logf.FromContext(ctx)
+	now := r.now()
+
+	expire, ok := trash.ExpireAtFrom(pv.Annotations)
+	if !ok {
+		d, err := r.retention(ctx, pv.Spec.ClaimRef.Namespace)
+		if err != nil {
+			return err
+		}
+		expire = now.Add(d)
+	}
+
+	if pv.Labels == nil {
+		pv.Labels = map[string]string{}
+	}
+	if pv.Annotations == nil {
+		pv.Annotations = map[string]string{}
+	}
+	pv.Labels[trash.LabelTrash] = trash.ValueTrue
+	if pv.Annotations[trash.AnnotationTrashedAt] == "" {
+		pv.Annotations[trash.AnnotationTrashedAt] = now.UTC().Format(time.RFC3339)
+	}
+	pv.Annotations[trash.AnnotationExpireAt] = expire.UTC().Format(time.RFC3339)
+	if pv.Spec.ClaimRef.UID != "" {
+		pv.Annotations[trash.AnnotationClaimUID] = string(pv.Spec.ClaimRef.UID)
+	}
+
+	if err := r.Update(ctx, pv); err != nil {
+		return err
+	}
+	log.Info("Moved Released PersistentVolume into trash",
+		"name", pv.Name,
+		"namespace", pv.Spec.ClaimRef.Namespace,
+		"claim", pv.Spec.ClaimRef.Name,
+		"expireAt", pv.Annotations[trash.AnnotationExpireAt])
+	return nil
+}
+
+func (r *TrashReconciler) ensureTrashedVolumeOnce(ctx context.Context, pv *corev1.PersistentVolume) error {
+	log := logf.FromContext(ctx)
+	tvName := trash.TrashedVolumeName(pv.Spec.ClaimRef.Name, pv.Spec.ClaimRef.UID)
+
+	ns := &corev1.Namespace{}
+	err := r.Get(ctx, types.NamespacedName{Name: pv.Spec.ClaimRef.Namespace}, ns)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	// Only the namespace the claim lived in gets a view: a namespace deleted and
+	// recreated under the same name has a different UID.
+	sameNamespace := err == nil && ns.UID != "" && string(ns.UID) == pv.Annotations[trash.AnnotationNamespaceUID]
+	if sameNamespace && ns.DeletionTimestamp.IsZero() {
+		tv := buildTrashedVolume(pv, tvName)
+		if createErr := r.Create(ctx, tv); createErr != nil {
+			if !apierrors.IsAlreadyExists(createErr) && !apierrors.IsNotFound(createErr) && !apierrors.IsForbidden(createErr) {
+				return createErr
+			}
+		} else {
+			log.Info("Created TrashedVolume for PersistentVolume", "name", tvName, "namespace", tv.Namespace, "volume", pv.Name)
+		}
+	} else if err == nil {
+		log.Info("Skipped TrashedVolume for PersistentVolume from another namespace incarnation",
+			"name", tvName, "namespace", ns.Name, "volume", pv.Name)
+	}
+
+	if pv.Annotations == nil {
+		pv.Annotations = map[string]string{}
+	}
+	pv.Annotations[trash.AnnotationTrashedVolume] = tvName
+	return r.Update(ctx, pv)
+}
+
+func buildTrashedVolume(pv *corev1.PersistentVolume, tvName string) *voltrashv1alpha1.TrashedVolume {
+	trashedAt, _ := time.Parse(time.RFC3339, pv.Annotations[trash.AnnotationTrashedAt])
+	expireAt, _ := trash.ExpireAtFrom(pv.Annotations)
+
+	spec := voltrashv1alpha1.TrashedVolumeSpec{
+		ClaimName:        pv.Spec.ClaimRef.Name,
+		VolumeName:       pv.Name,
+		Capacity:         pv.Spec.Capacity[corev1.ResourceStorage],
+		StorageClassName: pv.Spec.StorageClassName,
+		AccessModes:      slices.Clone(pv.Spec.AccessModes),
+		TrashedAt:        metav1.NewTime(trashedAt),
+		ExpireAt:         metav1.NewTime(expireAt),
+		Restore:          false,
+	}
+	if pv.Spec.VolumeMode != nil {
+		spec.VolumeMode = *pv.Spec.VolumeMode
+	}
+
+	return &voltrashv1alpha1.TrashedVolume{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      tvName,
+			Namespace: pv.Spec.ClaimRef.Namespace,
+		},
+		Spec: spec,
+	}
+}
+
+func (r *TrashReconciler) getTrashedVolume(ctx context.Context, pv *corev1.PersistentVolume) (*voltrashv1alpha1.TrashedVolume, error) {
+	tvName := pv.Annotations[trash.AnnotationTrashedVolume]
+	if tvName == "" || pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Namespace == "" {
+		return nil, nil
+	}
+	tv := &voltrashv1alpha1.TrashedVolume{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: pv.Spec.ClaimRef.Namespace, Name: tvName}, tv); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return tv, nil
+}
+
+func (r *TrashReconciler) reconcileRestore(ctx context.Context, pv *corev1.PersistentVolume, tv *voltrashv1alpha1.TrashedVolume) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	if tv.Namespace != pv.Spec.ClaimRef.Namespace || tv.Spec.VolumeName != pv.Name {
+		r.recordEvent(tv, pv, corev1.EventTypeWarning, eventReasonRestoreInvalid, eventActionRestore,
+			"TrashedVolume does not match PersistentVolume %s", pv.Name)
+		log.Info("Rejected restoration for mismatched TrashedVolume", "name", tv.Name, "namespace", tv.Namespace, "volume", pv.Name)
+		return ctrl.Result{}, nil
+	}
+
+	target := tv.Spec.RestoreClaimName
+	if target == "" {
+		target = tv.Spec.ClaimName
+	}
+
+	existing := &corev1.PersistentVolumeClaim{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: tv.Namespace, Name: target}, existing)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	pvcExists := err == nil
+
+	var restoredUID types.UID
+	if pvcExists {
+		if existing.Annotations[trash.AnnotationRestoredFrom] != tv.Name || existing.Spec.VolumeName != pv.Name {
+			r.recordEvent(tv, pv, corev1.EventTypeWarning, eventReasonRestoreConflict, eventActionRestore,
+				"PersistentVolumeClaim %s already exists; set spec.restoreClaimName or delete the existing claim", target)
+			log.Info("Postponed restoring TrashedVolume due to PersistentVolumeClaim name conflict",
+				"name", tv.Name, "namespace", tv.Namespace, "target", target)
+			return ctrl.Result{}, nil
+		}
+		restoredUID = existing.UID
+	}
+
+	if err := r.deleteStaleRestoredClaims(ctx, tv, target); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if claimRefNeedsAlign(pv.Spec.ClaimRef, tv.Namespace, target, restoredUID) {
+		pv.Spec.ClaimRef = &corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       "PersistentVolumeClaim",
+			Namespace:  tv.Namespace,
+			Name:       target,
+		}
+		if err := r.Update(ctx, pv); err != nil {
+			return ctrl.Result{}, err
+		}
+		log.Info("Aligned PersistentVolume claimRef for restoration", "name", pv.Name, "namespace", tv.Namespace, "target", target)
+	}
+
+	if !pvcExists {
+		pvc := buildRestoredPVC(tv, target)
+		if err := r.Create(ctx, pvc); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+			}
+			return ctrl.Result{}, err
+		}
+		log.Info("Created restored PersistentVolumeClaim", "name", target, "namespace", tv.Namespace, "volume", pv.Name)
+	}
+
+	return ctrl.Result{}, nil
+}
+
+// releaseAbandonedRestore points the claimRef of a PV reserved for a restore
+// back at its deleted claim, so the PV controller marks it Released again. A
+// PV left Available would bind to any claim of the reserved name, e.g. in a
+// recreated namespace, and would never be reclaimed on expiry.
+func (r *TrashReconciler) releaseAbandonedRestore(ctx context.Context, pv *corev1.PersistentVolume) error {
+	uid := types.UID(pv.Annotations[trash.AnnotationClaimUID])
+	if uid == "" {
+		uid = abandonedClaimUID
+	}
+	if pv.Spec.ClaimRef.UID == uid {
+		return nil
+	}
+	pv.Spec.ClaimRef.UID = uid
+	pv.Spec.ClaimRef.ResourceVersion = ""
+	if err := r.Update(ctx, pv); err != nil {
+		return err
+	}
+	logf.FromContext(ctx).Info("Released PersistentVolume of abandoned restoration",
+		"name", pv.Name, "namespace", pv.Spec.ClaimRef.Namespace, "claim", pv.Spec.ClaimRef.Name)
+	return nil
+}
+
+// deleteStaleRestoredClaims deletes unbound claims created for an earlier
+// restoreClaimName of the TrashedVolume.
+func (r *TrashReconciler) deleteStaleRestoredClaims(ctx context.Context, tv *voltrashv1alpha1.TrashedVolume, target string) error {
+	list := &corev1.PersistentVolumeClaimList{}
+	if err := r.List(ctx, list, client.InNamespace(tv.Namespace)); err != nil {
+		return err
+	}
+	for i := range list.Items {
+		pvc := &list.Items[i]
+		if pvc.Name == target || pvc.Annotations[trash.AnnotationRestoredFrom] != tv.Name ||
+			pvc.Status.Phase == corev1.ClaimBound || !pvc.DeletionTimestamp.IsZero() {
+			continue
+		}
+		err := r.Delete(ctx, pvc, client.Preconditions{UID: &pvc.UID, ResourceVersion: &pvc.ResourceVersion})
+		if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			return err
+		}
+		if err == nil {
+			logf.FromContext(ctx).Info("Deleted stale restored PersistentVolumeClaim",
+				"name", pvc.Name, "namespace", pvc.Namespace, "target", target)
+		}
+	}
+	return nil
+}
+
+func claimRefNeedsAlign(ref *corev1.ObjectReference, ns, target string, restoredUID types.UID) bool {
+	if ref == nil || ref.Namespace != ns || ref.Name != target {
+		return true
+	}
+	if ref.UID == "" {
+		return ref.ResourceVersion != ""
+	}
+	// Preserve the UID once kube-controller-manager binds the recreated PVC
+	// before transitioning pv.Status.Phase to Bound.
+	return restoredUID == "" || ref.UID != restoredUID
+}
+
+func buildRestoredPVC(tv *voltrashv1alpha1.TrashedVolume, target string) *corev1.PersistentVolumeClaim {
+	sc := tv.Spec.StorageClassName
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      target,
+			Namespace: tv.Namespace,
+			Annotations: map[string]string{
+				trash.AnnotationRestoredFrom: tv.Name,
+			},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      slices.Clone(tv.Spec.AccessModes),
+			StorageClassName: &sc,
+			VolumeName:       tv.Spec.VolumeName,
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceStorage: tv.Spec.Capacity.DeepCopy(),
+				},
+			},
+		},
+	}
+	if tv.Spec.VolumeMode != "" {
+		vm := tv.Spec.VolumeMode
+		pvc.Spec.VolumeMode = &vm
+	}
+	return pvc
+}
+
+func (r *TrashReconciler) finishRestore(ctx context.Context, pv *corev1.PersistentVolume) error {
+	log := logf.FromContext(ctx)
+
+	tv, err := r.getTrashedVolume(ctx, pv)
+	if err != nil {
+		return err
+	}
+	if tv != nil {
+		if err := r.Delete(ctx, tv, client.Preconditions{UID: &tv.UID, ResourceVersion: &tv.ResourceVersion}); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+	}
+
+	delete(pv.Labels, trash.LabelTrash)
+	delete(pv.Annotations, trash.AnnotationTrashedAt)
+	delete(pv.Annotations, trash.AnnotationExpireAt)
+	delete(pv.Annotations, trash.AnnotationTrashedVolume)
+	delete(pv.Annotations, trash.AnnotationClaimUID)
+	if err := r.Update(ctx, pv); err != nil {
+		return err
+	}
+	log.Info("Completed restoration of PersistentVolume", "name", pv.Name)
+	return nil
+}
+
+func (r *TrashReconciler) reconcileExpiry(ctx context.Context, pv *corev1.PersistentVolume, tv *voltrashv1alpha1.TrashedVolume) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	if pv.Status.Phase != corev1.VolumeReleased {
+		log.Info("Skipped expiry for non-Released PersistentVolume", "name", pv.Name, "phase", pv.Status.Phase)
+		return ctrl.Result{}, nil
+	}
+
+	now := r.now()
+	expire, ok := trash.ExpireAtFrom(pv.Annotations)
+	if !ok {
+		d, err := r.retention(ctx, pv.Spec.ClaimRef.Namespace)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		expire = now.Add(d)
+		if pv.Annotations == nil {
+			pv.Annotations = map[string]string{}
+		}
+		pv.Annotations[trash.AnnotationExpireAt] = expire.UTC().Format(time.RFC3339)
+		if err := r.Update(ctx, pv); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	if wait := expire.Sub(now); wait > 0 {
+		return ctrl.Result{RequeueAfter: wait}, nil
+	}
+
+	// Delete the TrashedVolume with preconditions first so a concurrent
+	// restore=true patch fails with Conflict and aborts expiry.
+	if tv != nil {
+		if err := r.Delete(ctx, tv, client.Preconditions{UID: &tv.UID, ResourceVersion: &tv.ResourceVersion}); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+
+	pv.Spec.PersistentVolumeReclaimPolicy = trash.OriginalReclaimPolicy(pv.Annotations)
+	delete(pv.Labels, trash.LabelManaged)
+	delete(pv.Labels, trash.LabelTrash)
+	delete(pv.Annotations, trash.AnnotationOriginalReclaimPolicy)
+	delete(pv.Annotations, trash.AnnotationTrashedAt)
+	delete(pv.Annotations, trash.AnnotationExpireAt)
+	delete(pv.Annotations, trash.AnnotationTrashedVolume)
+	delete(pv.Annotations, trash.AnnotationClaimUID)
+	delete(pv.Annotations, trash.AnnotationNamespaceUID)
+	if err := r.Update(ctx, pv); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	log.Info("Released expired PersistentVolume for reclamation",
+		"name", pv.Name,
+		"reclaimPolicy", pv.Spec.PersistentVolumeReclaimPolicy)
+	return ctrl.Result{}, nil
+}
+
+func (r *TrashReconciler) byTrashedVolume(_ context.Context, o client.Object) []reconcile.Request {
+	tv, ok := o.(*voltrashv1alpha1.TrashedVolume)
+	if !ok || tv.Spec.VolumeName == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: tv.Spec.VolumeName}}}
+}
+
+// byConflictingClaimDelete wakes restoring TrashedVolumes when a conflicting
+// PVC in the same namespace is removed.
+func (r *TrashReconciler) byConflictingClaimDelete(ctx context.Context, o client.Object) []reconcile.Request {
+	pvc, ok := o.(*corev1.PersistentVolumeClaim)
+	if !ok {
+		return nil
+	}
+	list := &voltrashv1alpha1.TrashedVolumeList{}
+	if err := r.List(ctx, list, client.InNamespace(pvc.Namespace)); err != nil {
+		return nil
+	}
+	var out []reconcile.Request
+	for i := range list.Items {
+		tv := &list.Items[i]
+		if !tv.Spec.Restore {
+			continue
+		}
+		target := tv.Spec.RestoreClaimName
+		if target == "" {
+			target = tv.Spec.ClaimName
+		}
+		if target == pvc.Name && tv.Spec.VolumeName != "" {
+			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: tv.Spec.VolumeName}})
+		}
+	}
+	return out
+}
+
+// SetupWithManager registers TrashReconciler with the Manager.
+func (r *TrashReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	managedPV := predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return trash.IsManaged(e.Object.GetLabels()) },
+		UpdateFunc:  func(e event.UpdateEvent) bool { return trash.IsManaged(e.ObjectNew.GetLabels()) },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(e event.GenericEvent) bool { return trash.IsManaged(e.Object.GetLabels()) },
+	}
+	pvcDeleted := predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		UpdateFunc:  func(event.UpdateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&corev1.PersistentVolume{}, builder.WithPredicates(managedPV)).
+		Watches(&voltrashv1alpha1.TrashedVolume{}, handler.EnqueueRequestsFromMapFunc(r.byTrashedVolume)).
+		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(r.byConflictingClaimDelete), builder.WithPredicates(pvcDeleted)).
+		Named("voltrash-trash").
+		Complete(r)
+}
