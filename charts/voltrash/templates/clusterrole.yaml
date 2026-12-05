@@ -8,8 +8,14 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
   - namespaces
-  - pods
   verbs:
   - get
   - list
@@ -19,6 +25,34 @@ rules:
   resources:
   - persistentvolumeclaims
   verbs:
+  - create
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumes
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - voltrash.scclabs.dev
+  resources:
+  - trashedvolumes
+  verbs:
+  - create
   - delete
   - get
   - list

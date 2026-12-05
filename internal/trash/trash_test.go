@@ -2,6 +2,7 @@ package trash
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -37,28 +39,39 @@ func newWorkspaceObj(name, trashRetention string) *unstructured.Unstructured {
 	return ws
 }
 
-func TestIsTrashed(t *testing.T) {
-	tests := []struct {
-		name   string
-		labels map[string]string
-		want   bool
-	}{
-		{"nil labels", nil, false},
-		{"trash label", map[string]string{LabelTrash: "true"}, true},
-		{"trash label false", map[string]string{LabelTrash: "false"}, false},
-		{"unrelated label", map[string]string{"app": "demo"}, false},
+func TestLabelHelpers(t *testing.T) {
+	if IsManaged(nil) || IsManaged(map[string]string{LabelManaged: "false"}) {
+		t.Error("IsManaged returned true unexpectedly")
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := IsTrashed(tt.labels); got != tt.want {
-				t.Errorf("IsTrashed(%v) = %v, want %v", tt.labels, got, tt.want)
-			}
-		})
+	if !IsManaged(map[string]string{LabelManaged: ValueTrue}) {
+		t.Error("IsManaged returned false for managed=true")
+	}
+
+	if IsTrashed(nil) || IsTrashed(map[string]string{LabelTrash: "false"}) || IsTrashed(map[string]string{LabelTrash: ValueSkip}) {
+		t.Error("IsTrashed returned true unexpectedly")
+	}
+	if !IsTrashed(map[string]string{LabelTrash: ValueTrue}) {
+		t.Error("IsTrashed returned false for trash=true")
+	}
+
+	if IsSkipped(nil) || IsSkipped(map[string]string{LabelTrash: ValueTrue}) {
+		t.Error("IsSkipped returned true unexpectedly")
+	}
+	if !IsSkipped(map[string]string{LabelTrash: ValueSkip}) {
+		t.Error("IsSkipped returned false for trash=skip")
 	}
 }
 
-func TestExpireAt(t *testing.T) {
+func TestExpireAtFromAndExpireAt(t *testing.T) {
 	want := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+
+	if got, ok := ExpireAtFrom(map[string]string{AnnotationExpireAt: want.Format(time.RFC3339)}); !ok || !got.Equal(want) {
+		t.Fatalf("ExpireAtFrom() = (%v, %v), want (%v, true)", got, ok, want)
+	}
+	if _, ok := ExpireAtFrom(map[string]string{AnnotationExpireAt: "not-a-time"}); ok {
+		t.Fatal("ExpireAtFrom() accepted malformed timestamp")
+	}
+
 	tests := []struct {
 		name        string
 		labels      map[string]string
@@ -81,6 +94,60 @@ func TestExpireAt(t *testing.T) {
 				t.Errorf("ExpireAt() = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+func TestTrashedVolumeName(t *testing.T) {
+	tests := []struct {
+		name      string
+		claimName string
+		claimUID  types.UID
+		want      string
+	}{
+		{
+			name:      "normal pvc and uuid",
+			claimName: "data-0",
+			claimUID:  "8f9e1a2b-3c4d-5e6f-7a8b-9c0d1e2f3a4b",
+			want:      "data-0-8f9e1a2b",
+		},
+		{
+			name:      "long pvc name truncated cleanly without trailing hyphen",
+			claimName: strings.Repeat("a", 53) + "-extra-long-name",
+			claimUID:  "12345678-90ab-cdef-1234-567890abcdef",
+			want:      strings.Repeat("a", 53) + "-12345678",
+		},
+		{
+			name:      "long pvc name ending with dot after truncation",
+			claimName: strings.Repeat("a", 53) + ".sub.domain",
+			claimUID:  "abcdef01-2345",
+			want:      strings.Repeat("a", 53) + "-abcdef01",
+		},
+		{
+			name:      "empty uid fallback",
+			claimName: "data",
+			claimUID:  "",
+			want:      "data-00000000",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := TrashedVolumeName(tt.claimName, tt.claimUID)
+			if got != tt.want {
+				t.Errorf("TrashedVolumeName(%q, %q) = %q, want %q", tt.claimName, tt.claimUID, got, tt.want)
+			}
+			if len(got) > maxTrashedVolumeName {
+				t.Errorf("len(%q) = %d > %d", got, len(got), maxTrashedVolumeName)
+			}
+		})
+	}
+}
+
+func TestOriginalReclaimPolicy(t *testing.T) {
+	if got := OriginalReclaimPolicy(nil); got != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("OriginalReclaimPolicy(nil) = %q, want Delete", got)
+	}
+	if got := OriginalReclaimPolicy(map[string]string{AnnotationOriginalReclaimPolicy: "Retain"}); got != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("OriginalReclaimPolicy(Retain) = %q, want Retain", got)
 	}
 }
 

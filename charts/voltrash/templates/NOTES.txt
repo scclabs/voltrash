@@ -1,12 +1,13 @@
 voltrash {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
-It purges trashed volumes (PersistentVolumeClaims) once their retention has
-passed. Retention comes from the owning project's trashRetention, else from the
+It protects dynamically provisioned PersistentVolumes by switching them to
+Retain while Bound, creates TrashedVolume (vt) records when claims are deleted,
+supports self-service restoration, and releases expired volumes back to Delete.
+Retention comes from the owning Workspace's spec.trashRetention, else from the
 platform config in {{ .Values.platform.namespace | default .Release.Namespace }}/{{ .Values.platform.configMap }}.
-
-It needs the Project CRD (workspace.scclabs.dev) to be installed in the cluster.
 
 Check the operator:
 
   kubectl -n {{ .Release.Namespace }} get deployment {{ include "voltrash.fullname" . }}
   kubectl -n {{ .Release.Namespace }} logs deployment/{{ include "voltrash.fullname" . }}
+  kubectl get vt -A

@@ -26,7 +26,10 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -36,18 +39,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-
+	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
 	"github.com/scclabs/voltrash/internal/config"
 )
-
-// These tests use Ginkgo (BDD-style Go testing framework). Refer to
-// http://onsi.github.io/ginkgo/ to learn more about Ginkgo.
-
-// projectModule is the module of the project operator. It owns the Project CRD,
-// which the operator reads for each project's trash retention. Its reconcilers
-// are not run here.
 
 // platformNamespace holds the platform ConfigMap that workspace renders.
 const platformNamespace = "workspace-system"
@@ -83,11 +77,15 @@ var _ = BeforeSuite(func() {
 
 	var err error
 	Expect(corev1.AddToScheme(scheme.Scheme)).To(Succeed())
-	crdDir := filepath.Join("testdata", "crds")
+	Expect(eventsv1.AddToScheme(scheme.Scheme)).To(Succeed())
+	Expect(voltrashv1alpha1.AddToScheme(scheme.Scheme)).To(Succeed())
 
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
-		CRDDirectoryPaths:     []string{crdDir},
+		CRDDirectoryPaths: []string{
+			filepath.Join("testdata", "crds"),
+			filepath.Join("..", "..", "config", "crd", "bases"),
+		},
 		ErrorIfCRDPathMissing: true,
 	}
 
@@ -96,7 +94,6 @@ var _ = BeforeSuite(func() {
 		testEnv.BinaryAssetsDirectory = getFirstFoundEnvTestBinaryDir()
 	}
 
-	// cfg is defined in this file globally.
 	cfg, err = testEnv.Start()
 	Expect(err).NotTo(HaveOccurred())
 	Expect(cfg).NotTo(BeNil())
@@ -105,8 +102,8 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
 
-	// The platform ConfigMap and two project namespaces: one of a project that
-	// sets a retention, and one with no project at all.
+	// The platform ConfigMap and two project namespaces: one of a workspace that
+	// sets a 1h retention, and one with no workspace (falls back to 24h platform).
 	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: platformNamespace}})).To(Succeed())
 	Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: config.DefaultConfigMapName, Namespace: platformNamespace},
@@ -124,17 +121,20 @@ var _ = BeforeSuite(func() {
 		Name: "ws-demo", Labels: map[string]string{"workspace.scclabs.dev/name": "demo"},
 	}})).To(Succeed())
 	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-plain"}})).To(Succeed())
-	// Pods need the default ServiceAccount, which no controller creates in envtest.
-	Expect(k8sClient.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "ws-plain"}})).To(Succeed())
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme.Scheme,
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	Expect(err).NotTo(HaveOccurred())
-	Expect((&PersistentVolumeClaimReconciler{
+
+	Expect((&ProtectReconciler{
 		Client: mgr.GetClient(),
-		Config: &config.Loader{Reader: mgr.GetAPIReader(), Namespace: platformNamespace, Name: config.DefaultConfigMapName},
+	}).SetupWithManager(mgr)).To(Succeed())
+	Expect((&TrashReconciler{
+		Client:   mgr.GetClient(),
+		Config:   &config.Loader{Reader: mgr.GetAPIReader(), Namespace: platformNamespace, Name: config.DefaultConfigMapName},
+		Recorder: mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
 	}).SetupWithManager(mgr)).To(Succeed())
 
 	go func() {
@@ -150,14 +150,6 @@ var _ = AfterSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 })
 
-// getFirstFoundEnvTestBinaryDir locates the first binary in the specified path.
-// ENVTEST-based tests depend on specific binaries, usually located in paths set by
-// controller-runtime. When running tests directly (e.g., via an IDE) without using
-// Makefile targets, the 'BinaryAssetsDirectory' must be explicitly configured.
-//
-// This function streamlines the process by finding the required binaries, similar to
-// setting the 'KUBEBUILDER_ASSETS' environment variable. To ensure the binaries are
-// properly set up, run 'make setup-envtest' beforehand.
 func getFirstFoundEnvTestBinaryDir() string {
 	basePath := filepath.Join("..", "..", "bin", "k8s")
 	entries, err := os.ReadDir(basePath)

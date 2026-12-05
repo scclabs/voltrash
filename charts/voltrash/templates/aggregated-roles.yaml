@@ -1,0 +1,36 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "voltrash.fullname" . }}-view
+  labels:
+    {{- include "voltrash.labels" . | nindent 4 }}
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+rules:
+- apiGroups:
+  - voltrash.scclabs.dev
+  resources:
+  - trashedvolumes
+  verbs:
+  - get
+  - list
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "voltrash.fullname" . }}-edit
+  labels:
+    {{- include "voltrash.labels" . | nindent 4 }}
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+rules:
+- apiGroups:
+  - voltrash.scclabs.dev
+  resources:
+  - trashedvolumes
+  verbs:
+  - get
+  - list
+  - watch
+  - patch
+  - update

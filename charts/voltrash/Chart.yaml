@@ -1,16 +1,17 @@
 apiVersion: v2
 name: voltrash
-description: Kubernetes 存储回收站算子，按保留期策略安全清理已移入回收站的项目持久卷 PVC
+description: Kubernetes 存储回收站算子，通过 PV Retain 托管与 TrashedVolume 实现原生删除保护、自助恢复与到期自动回收
 home: https://github.com/scclabs/voltrash
 sources:
   - https://github.com/scclabs/voltrash
 type: application
-version: 0.4.0
-appVersion: "0.4.0"
+version: 0.5.0
+appVersion: "0.5.0"
 keywords:
   - kubernetes
   - operator
   - trash
+  - persistentvolume
   - persistentvolumeclaim
 annotations:
   org.opencontainers.image.source: https://github.com/scclabs/voltrash
