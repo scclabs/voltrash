@@ -1,6 +1,6 @@
 # voltrash — 开发与 Agent 指南
 
-`voltrash` 是 Kubernetes 存储卷回收站算子，通过提前将动态持久卷（PV）的回收策略托管为 `Retain`，在 PVC 或命名空间被删除后自动保留底层 PV 并生成 `TrashedVolume` 视图，支持自助恢复并在保留期到期后还原回收策略交由 CSI 释放空间。
+`voltrash` 是 Kubernetes 存储卷回收站算子，通过提前将动态持久卷（PV）的回收策略托管为 `Retain`，在 PVC 或命名空间被删除后自动保留底层 PV 并生成 `TrashedVolume` 视图，支持自助恢复并在保留期到期后还原回收策略交由 CSI 释放空间。完整架构、CRD 契约、部署与发布指南见 [README.md](./README.md) 与 [docs/](./docs/)。
 
 ## 项目结构
 
