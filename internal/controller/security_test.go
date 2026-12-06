@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -398,5 +399,190 @@ func TestCacheTransformsStripHeavyFieldsPreservingRequiredFields(t *testing.T) {
 	}
 	if ns.UID != "uid-1" || ns.Labels[trash.LabelWorkspace] != "demo" {
 		t.Fatal("Namespace required fields were lost during transform")
+	}
+}
+
+func TestSecurityForgedTrashedVolumeStillReleasesAbandonedAvailablePV(t *testing.T) {
+	ctx := context.Background()
+	for _, restoreFlag := range []bool{true, false} {
+		name := "restore=false"
+		if restoreFlag {
+			name = "restore=true"
+		}
+		t.Run(name, func(t *testing.T) {
+			recreatedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-victim", UID: "uid-new-tenant"}}
+			tvName := trash.TrashedVolumeName("secret", "claim-old-uid")
+			pv := newTrashedPV("pv-avail", "ws-victim", "uid-old-tenant", "secret", "claim-old-uid", tvName, "tv-old-uid")
+			pv.Status.Phase = corev1.VolumeAvailable
+			// Simulate PV reserved for restore before original namespace was deleted.
+			pv.Spec.ClaimRef.UID = ""
+
+			unownedTV := &voltrashv1alpha1.TrashedVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: tvName, Namespace: "ws-victim", UID: "attacker-tv-uid"},
+				Spec: voltrashv1alpha1.TrashedVolumeSpec{
+					ClaimName:        "secret",
+					VolumeName:       "pv-avail",
+					Capacity:         resource.MustParse("10Gi"),
+					StorageClassName: "standard",
+					AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					TrashedAt:        metav1.NewTime(time.Unix(1700000000, 0).UTC()),
+					ExpireAt:         metav1.NewTime(time.Unix(1700604800, 0).UTC()),
+					Restore:          restoreFlag,
+				},
+			}
+
+			c := newSecurityClient(t, recreatedNS, pv, unownedTV)
+			rec := events.NewFakeRecorder(10)
+			r := &TrashReconciler{
+				Client:   c,
+				Recorder: rec,
+				Now:      func() time.Time { return time.Unix(1700000100, 0).UTC() },
+			}
+
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-avail"}}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Abandoned restore must be released back to claim-old-uid despite forged TV.
+			gotPV := &corev1.PersistentVolume{}
+			if err := c.Get(ctx, types.NamespacedName{Name: "pv-avail"}, gotPV); err != nil {
+				t.Fatal(err)
+			}
+			if gotPV.Spec.ClaimRef.UID != "claim-old-uid" {
+				t.Fatalf("pv-avail ClaimRef.UID = %q, want claim-old-uid", gotPV.Spec.ClaimRef.UID)
+			}
+			if err := c.Get(ctx, types.NamespacedName{Namespace: "ws-victim", Name: "secret"}, &corev1.PersistentVolumeClaim{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("restored PVC must not exist, err=%v", err)
+			}
+			// Unowned TrashedVolume must not be deleted.
+			if err := c.Get(ctx, types.NamespacedName{Namespace: "ws-victim", Name: tvName}, &voltrashv1alpha1.TrashedVolume{}); err != nil {
+				t.Fatalf("unowned TrashedVolume must remain untouched, err=%v", err)
+			}
+			if restoreFlag {
+				select {
+				case ev := <-rec.Events:
+					if !strings.Contains(ev, eventReasonRestoreInvalid) {
+						t.Fatalf("expected RestoreInvalid event, got %q", ev)
+					}
+				default:
+					t.Fatal("expected RestoreInvalid event when restore=true")
+				}
+			}
+		})
+	}
+}
+
+func TestSecurityUnownedTrashedVolumeDoesNotBlockExpiryOrGetDeleted(t *testing.T) {
+	ctx := context.Background()
+	for _, restoreFlag := range []bool{true, false} {
+		name := "restore=false"
+		if restoreFlag {
+			name = "restore=true"
+		}
+		t.Run(name, func(t *testing.T) {
+			recreatedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-victim", UID: "uid-new-tenant"}}
+			tvName := trash.TrashedVolumeName("secret", "claim-old-uid")
+			pv := newTrashedPV("pv-exp", "ws-victim", "uid-old-tenant", "secret", "claim-old-uid", tvName, string(trash.AbandonedUID))
+
+			unownedTV := &voltrashv1alpha1.TrashedVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: tvName, Namespace: "ws-victim", UID: "new-tenant-tv-uid"},
+				Spec: voltrashv1alpha1.TrashedVolumeSpec{
+					ClaimName:        "secret",
+					VolumeName:       "pv-exp",
+					Capacity:         resource.MustParse("10Gi"),
+					StorageClassName: "standard",
+					AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					TrashedAt:        metav1.NewTime(time.Unix(1700000000, 0).UTC()),
+					ExpireAt:         metav1.NewTime(time.Unix(1700604800, 0).UTC()),
+					Restore:          restoreFlag,
+				},
+			}
+
+			now := time.Unix(1700000100, 0).UTC()
+			c := newSecurityClient(t, recreatedNS, pv, unownedTV)
+			rec := events.NewFakeRecorder(10)
+			r := &TrashReconciler{
+				Client:   c,
+				Recorder: rec,
+				Now:      func() time.Time { return now },
+			}
+
+			// Before expiry: schedules exact RequeueAfter and does not restore or delete unowned TV.
+			res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-exp"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantWait := time.Unix(1700604800, 0).UTC().Sub(now)
+			if res.RequeueAfter != wantWait {
+				t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, wantWait)
+			}
+			gotPV := &corev1.PersistentVolume{}
+			if err := c.Get(ctx, types.NamespacedName{Name: "pv-exp"}, gotPV); err != nil {
+				t.Fatal(err)
+			}
+			if gotPV.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+				t.Fatalf("PV should remain Retain before expiry, got %s", gotPV.Spec.PersistentVolumeReclaimPolicy)
+			}
+
+			// Advance past ExpireAt: PV must expire to Delete and unowned TV must remain intact.
+			now = time.Unix(1700604801, 0).UTC()
+			res, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-exp"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.RequeueAfter != 0 {
+				t.Fatalf("expected zero RequeueAfter after expiry, got %v", res.RequeueAfter)
+			}
+			if err := c.Get(ctx, types.NamespacedName{Name: "pv-exp"}, gotPV); err != nil {
+				t.Fatal(err)
+			}
+			if gotPV.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+				t.Fatalf("expired PV reclaimPolicy = %s, want Delete", gotPV.Spec.PersistentVolumeReclaimPolicy)
+			}
+			if trash.IsManaged(gotPV.Labels) || trash.IsTrashed(gotPV.Labels) {
+				t.Fatalf("expired PV should clear managed/trash labels, got %v", gotPV.Labels)
+			}
+			if err := c.Get(ctx, types.NamespacedName{Namespace: "ws-victim", Name: tvName}, &voltrashv1alpha1.TrashedVolume{}); err != nil {
+				t.Fatalf("unowned TrashedVolume must not be deleted on expiry, err=%v", err)
+			}
+		})
+	}
+}
+
+func TestSecurityFinishRestoreDoesNotDeleteUnownedTrashedVolume(t *testing.T) {
+	ctx := context.Background()
+	recreatedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-victim", UID: "uid-new-tenant"}}
+	tvName := trash.TrashedVolumeName("data", "claim-old-uid")
+	pv := newTrashedPV("pv-bound", "ws-victim", "uid-old-tenant", "data", "claim-old-uid", tvName, "tv-old-uid")
+	pv.Status.Phase = corev1.VolumeBound
+
+	unownedTV := &voltrashv1alpha1.TrashedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: tvName, Namespace: "ws-victim", UID: "new-tenant-tv-uid"},
+		Spec: voltrashv1alpha1.TrashedVolumeSpec{
+			ClaimName:        "data",
+			VolumeName:       "pv-bound",
+			Capacity:         resource.MustParse("10Gi"),
+			StorageClassName: "standard",
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			TrashedAt:        metav1.NewTime(time.Unix(1700000000, 0).UTC()),
+			ExpireAt:         metav1.NewTime(time.Unix(1700604800, 0).UTC()),
+		},
+	}
+
+	c := newSecurityClient(t, recreatedNS, pv, unownedTV)
+	r := &TrashReconciler{Client: c}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-bound"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotPV := &corev1.PersistentVolume{}
+	if err := c.Get(ctx, types.NamespacedName{Name: "pv-bound"}, gotPV); err != nil {
+		t.Fatal(err)
+	}
+	if trash.IsTrashed(gotPV.Labels) || gotPV.Annotations[trash.AnnotationTrashedVolume] != "" {
+		t.Fatalf("finishRestore did not clear trash markers: labels=%v annotations=%v", gotPV.Labels, gotPV.Annotations)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "ws-victim", Name: tvName}, &voltrashv1alpha1.TrashedVolume{}); err != nil {
+		t.Fatalf("finishRestore must not delete unowned TrashedVolume, err=%v", err)
 	}
 }

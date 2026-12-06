@@ -78,11 +78,11 @@ func (r *TrashReconciler) retention(ctx context.Context, ns string) (time.Durati
 	return trash.Retention(ctx, r.Client, ns, cfg.TrashRetention.Duration)
 }
 
-func (r *TrashReconciler) recordEvent(regarding, related client.Object, eventType, reason, action, note string, args ...any) {
+func (r *TrashReconciler) recordRestoreWarning(regarding, related client.Object, reason, note string, args ...any) {
 	if r.Recorder == nil {
 		return
 	}
-	r.Recorder.Eventf(regarding, related, eventType, reason, action, note, args...)
+	r.Recorder.Eventf(regarding, related, corev1.EventTypeWarning, reason, eventActionRestore, note, args...)
 }
 
 // Reconcile drives intake, view creation, restoration, and expiry for a managed PV.
@@ -134,6 +134,12 @@ func (r *TrashReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+	}
+
+	var err error
+	tv, err = r.validateTrashedVolume(ctx, pv, tv)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	if tv != nil && tv.Spec.Restore {
@@ -248,7 +254,7 @@ func (r *TrashReconciler) ensureViewObject(ctx context.Context, pv *corev1.Persi
 			pv.Annotations[trash.AnnotationTrashedVolumeUID] = string(existing.UID)
 			return existing, nil
 		}
-		r.recordEvent(existing, pv, corev1.EventTypeWarning, eventReasonRestoreInvalid, eventActionRestore,
+		r.recordRestoreWarning(existing, pv, eventReasonRestoreInvalid,
 			"Rejected pre-existing conflicting TrashedVolume %s for PersistentVolume %s", tvName, pv.Name)
 		log.Info("Blocked conflicting pre-existing TrashedVolume", "name", tvName, "namespace", existing.Namespace, "volume", pv.Name)
 		pv.Annotations[trash.AnnotationTrashedVolume] = tvName
@@ -313,6 +319,29 @@ func (r *TrashReconciler) getTrashedVolume(ctx context.Context, pv *corev1.Persi
 	return tv, nil
 }
 
+// validateTrashedVolume verifies ownership of tv for pv. When invalid/unowned,
+// it emits RestoreInvalid if restore was requested and returns nil so the caller
+// can proceed to releaseAbandonedRestore or reconcileExpiry without deleting tv.
+func (r *TrashReconciler) validateTrashedVolume(ctx context.Context, pv *corev1.PersistentVolume, tv *voltrashv1alpha1.TrashedVolume) (*voltrashv1alpha1.TrashedVolume, error) {
+	if tv == nil {
+		return nil, nil
+	}
+	valid, err := r.validateRestoreTarget(ctx, pv, tv)
+	if err != nil {
+		return nil, err
+	}
+	if valid {
+		return tv, nil
+	}
+	if tv.Spec.Restore {
+		r.recordRestoreWarning(tv, pv, eventReasonRestoreInvalid,
+			"TrashedVolume does not match PersistentVolume %s", pv.Name)
+		logf.FromContext(ctx).Info("Rejected restoration for invalid TrashedVolume",
+			"name", tv.Name, "namespace", tv.Namespace, "volume", pv.Name)
+	}
+	return nil, nil
+}
+
 // validateRestoreTarget enforces namespace-UID, PV ownership, and view-UID
 // invariants so forged or cross-namespace TrashedVolumes can never hijack a PV.
 func (r *TrashReconciler) validateRestoreTarget(ctx context.Context, pv *corev1.PersistentVolume, tv *voltrashv1alpha1.TrashedVolume) (bool, error) {
@@ -349,7 +378,7 @@ func (r *TrashReconciler) reconcileRestore(ctx context.Context, pv *corev1.Persi
 		return ctrl.Result{}, err
 	}
 	if !valid {
-		r.recordEvent(tv, pv, corev1.EventTypeWarning, eventReasonRestoreInvalid, eventActionRestore,
+		r.recordRestoreWarning(tv, pv, eventReasonRestoreInvalid,
 			"TrashedVolume does not match PersistentVolume %s", pv.Name)
 		log.Info("Rejected restoration for invalid TrashedVolume", "name", tv.Name, "namespace", tv.Namespace, "volume", pv.Name)
 		return ctrl.Result{}, nil
@@ -367,7 +396,7 @@ func (r *TrashReconciler) reconcileRestore(ctx context.Context, pv *corev1.Persi
 	var restoredUID types.UID
 	if pvcExists {
 		if existing.Annotations[trash.AnnotationRestoredFrom] != tv.Name || existing.Spec.VolumeName != pv.Name {
-			r.recordEvent(tv, pv, corev1.EventTypeWarning, eventReasonRestoreConflict, eventActionRestore,
+			r.recordRestoreWarning(tv, pv, eventReasonRestoreConflict,
 				"PersistentVolumeClaim %s already exists; set spec.restoreClaimName or delete the existing claim", target)
 			log.Info("Postponed restoring TrashedVolume due to PersistentVolumeClaim name conflict",
 				"name", tv.Name, "namespace", tv.Namespace, "target", target)
@@ -516,8 +545,14 @@ func (r *TrashReconciler) finishRestore(ctx context.Context, pv *corev1.Persiste
 		return err
 	}
 	if tv != nil {
-		if _, err := deleteWithPreconditions(ctx, r.Client, tv, false); err != nil {
+		valid, err := r.validateRestoreTarget(ctx, pv, tv)
+		if err != nil {
 			return err
+		}
+		if valid {
+			if _, err := deleteWithPreconditions(ctx, r.Client, tv, false); err != nil {
+				return err
+			}
 		}
 	}
 
