@@ -52,6 +52,11 @@ trashRetention: 24h
 			want:    DefaultTrashRetention,
 		},
 		{
+			name:    "negative trashRetention falls back to the default",
+			objects: []*corev1.ConfigMap{configMap("trashRetention: -5h\n")},
+			want:    DefaultTrashRetention,
+		},
+		{
 			name:    "empty config uses the default",
 			objects: []*corev1.ConfigMap{configMap("")},
 			want:    DefaultTrashRetention,
@@ -90,5 +95,45 @@ trashRetention: 24h
 				t.Errorf("TrashRetention = %v, want %v", cfg.TrashRetention.Duration, tt.want)
 			}
 		})
+	}
+}
+
+func TestLoaderCacheTTL(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	cm := configMap("trashRetention: 12h\n")
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(cm).Build()
+	now := time.Unix(1700000000, 0).UTC()
+	l := &Loader{
+		Reader:    c,
+		Namespace: testNamespace,
+		Name:      testName,
+		CacheTTL:  5 * time.Second,
+		Now:       func() time.Time { return now },
+	}
+
+	cfg, err := l.Get(context.Background())
+	if err != nil || cfg.TrashRetention.Duration != 12*time.Hour {
+		t.Fatalf("first Get() = (%v, %v), want 12h", cfg, err)
+	}
+
+	// Update ConfigMap in the backend; within CacheTTL the cached value is returned.
+	cm.Data[configKey] = "trashRetention: 48h\n"
+	if err := c.Update(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Second)
+	cfg, err = l.Get(context.Background())
+	if err != nil || cfg.TrashRetention.Duration != 12*time.Hour {
+		t.Fatalf("cached Get() = (%v, %v), want cached 12h", cfg, err)
+	}
+
+	// Once TTL expires, the updated ConfigMap is read.
+	now = now.Add(4 * time.Second)
+	cfg, err = l.Get(context.Background())
+	if err != nil || cfg.TrashRetention.Duration != 48*time.Hour {
+		t.Fatalf("refreshed Get() = (%v, %v), want 48h", cfg, err)
 	}
 }

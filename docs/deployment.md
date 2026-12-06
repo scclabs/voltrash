@@ -36,12 +36,16 @@ helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
 | `--leader-elect` | `false` | 开启 Leader 选举 |
 | `--metrics-secure` | `true` | metrics 端点使用 HTTPS 并启用 authn/authz |
 | `--enable-http2` | `false` | 是否对 metrics 服务开启 HTTP/2 |
+| `--kube-api-qps` | `50` | 控制器客户端访问 API Server 的持续 QPS 上限 |
+| `--kube-api-burst` | `100` | 控制器客户端访问 API Server 的突发 Burst 上限 |
+| `--max-concurrent-reconciles` | `8` | 每个控制器的最大并发 Reconcile 协程数 |
 
 ## RBAC 最小权限
 
 - **控制器权限**：
-  - `PersistentVolume`：读写更新（**无 `delete` 权限**）
-  - `PersistentVolumeClaim` 与 `TrashedVolume`：管理权限
+  - `PersistentVolume`：读取与更新（`get`/`list`/`watch`/`update`/`patch`，**无 `delete` 权限**）
+  - `PersistentVolumeClaim`：读写与创建/删除（`get`/`list`/`watch`/`create`/`delete`）
+  - `TrashedVolume`：读取与创建/删除（`get`/`list`/`watch`/`create`/`delete`，**无 `update`/`patch` 权限**）
   - `Event`：创建与更新
   - `Namespace` 与 `Workspace`：只读
   - 平台 ConfigMap `workspace-platform`：单对象只读（不缓存全集群 ConfigMap）
@@ -55,5 +59,5 @@ helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
 
 ```bash
 kubectl get pv -l voltrash.scclabs.dev/managed=true -o name | xargs -r -I{} \
-  kubectl patch {} --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"},"metadata":{"labels":{"voltrash.scclabs.dev/managed":null,"voltrash.scclabs.dev/trash":null},"annotations":{"voltrash.scclabs.dev/original-reclaim-policy":null,"voltrash.scclabs.dev/trashed-at":null,"voltrash.scclabs.dev/expire-at":null,"voltrash.scclabs.dev/trashed-volume":null,"voltrash.scclabs.dev/namespace-uid":null,"voltrash.scclabs.dev/claim-uid":null}}}'
+  kubectl patch {} --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"},"metadata":{"labels":{"voltrash.scclabs.dev/managed":null,"voltrash.scclabs.dev/trash":null},"annotations":{"voltrash.scclabs.dev/original-reclaim-policy":null,"voltrash.scclabs.dev/trashed-at":null,"voltrash.scclabs.dev/expire-at":null,"voltrash.scclabs.dev/trashed-volume":null,"voltrash.scclabs.dev/trashed-volume-uid":null,"voltrash.scclabs.dev/namespace-uid":null,"voltrash.scclabs.dev/claim-uid":null}}}'
 ```

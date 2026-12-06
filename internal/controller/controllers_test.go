@@ -292,6 +292,7 @@ var _ = Describe("voltrash controllers", func() {
 				g.Expect(exp).To(BeTemporally("~", time.Now().Add(time.Hour), 5*time.Minute))
 
 				tv := readTV("ws-demo", tvName)
+				g.Expect(pv.Annotations).To(HaveKeyWithValue(trash.AnnotationTrashedVolumeUID, string(tv.UID)))
 				g.Expect(tv.Spec.ClaimName).To(Equal("once-pvc"))
 				g.Expect(tv.Spec.VolumeName).To(Equal("pv-once"))
 				g.Expect(tv.Spec.Restore).To(BeFalse())
@@ -302,6 +303,10 @@ var _ = Describe("voltrash controllers", func() {
 			badClaim := tv.DeepCopy()
 			badClaim.Spec.ClaimName = "tampered"
 			Expect(k8sClient.Update(ctx, badClaim)).NotTo(Succeed())
+
+			badVolume := tv.DeepCopy()
+			badVolume.Spec.VolumeName = "pv-other"
+			Expect(k8sClient.Update(ctx, badVolume)).NotTo(Succeed())
 
 			badRestoreName := tv.DeepCopy()
 			badRestoreName.Spec.RestoreClaimName = "INVALID_NAME"
