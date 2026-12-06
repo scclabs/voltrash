@@ -46,6 +46,10 @@ const (
 	// AnnotationTrashedVolume records the TrashedVolume name created for a PV.
 	// Its presence prevents recreating a TrashedVolume if the original is lost.
 	AnnotationTrashedVolume = "voltrash.scclabs.dev/trashed-volume"
+	// AnnotationTrashedVolumeUID records the UID of the controller-created
+	// TrashedVolume (or AbandonedUID when view creation was skipped/rejected),
+	// preventing forged TrashedVolume objects from restoring the PV.
+	AnnotationTrashedVolumeUID = "voltrash.scclabs.dev/trashed-volume-uid"
 	// AnnotationNamespaceUID records the UID of the namespace a managed PV's
 	// claim lived in, so a recreated namespace of the same name never gets a
 	// TrashedVolume for the old data.
@@ -55,6 +59,10 @@ const (
 	AnnotationClaimUID = "voltrash.scclabs.dev/claim-uid"
 	// AnnotationRestoredFrom marks a PVC created by restoring a TrashedVolume.
 	AnnotationRestoredFrom = "voltrash.scclabs.dev/restored-from"
+
+	// AbandonedUID is a sentinel UID used for abandoned claimRefs or blocked
+	// TrashedVolume views that no live Kubernetes object can match.
+	AbandonedUID types.UID = "00000000-0000-0000-0000-000000000000"
 
 	compactTimestampLayout = "20060102T150405Z"
 	maxTrashedVolumeName   = 63
@@ -116,6 +124,15 @@ func OriginalReclaimPolicy(annotations map[string]string) corev1.PersistentVolum
 		return corev1.PersistentVolumeReclaimPolicy(raw)
 	}
 	return corev1.PersistentVolumeReclaimDelete
+}
+
+// RestoreTarget returns the target PVC name for restoration: restoreClaimName
+// when non-empty, otherwise the original claimName.
+func RestoreTarget(claimName, restoreClaimName string) string {
+	if restoreClaimName != "" {
+		return restoreClaimName
+	}
+	return claimName
 }
 
 // TrashedVolumeName derives a deterministic, DNS-1123 valid TrashedVolume name

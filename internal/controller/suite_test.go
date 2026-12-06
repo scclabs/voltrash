@@ -124,17 +124,20 @@ var _ = BeforeSuite(func() {
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme.Scheme,
+		Cache:   CacheOptions(),
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	Expect(err).NotTo(HaveOccurred())
 
 	Expect((&ProtectReconciler{
-		Client: mgr.GetClient(),
+		Client:                  mgr.GetClient(),
+		MaxConcurrentReconciles: 4,
 	}).SetupWithManager(mgr)).To(Succeed())
 	Expect((&TrashReconciler{
-		Client:   mgr.GetClient(),
-		Config:   &config.Loader{Reader: mgr.GetAPIReader(), Namespace: platformNamespace, Name: config.DefaultConfigMapName},
-		Recorder: mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
+		Client:                  mgr.GetClient(),
+		Config:                  &config.Loader{Reader: mgr.GetAPIReader(), Namespace: platformNamespace, Name: config.DefaultConfigMapName},
+		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
+		MaxConcurrentReconciles: 4,
 	}).SetupWithManager(mgr)).To(Succeed())
 
 	go func() {

@@ -36,10 +36,12 @@ import (
 type TrashedVolumeSpec struct {
 	// ClaimName is the original PersistentVolumeClaim name.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	ClaimName string `json:"claimName"`
 
 	// VolumeName is the backing PersistentVolume name.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	VolumeName string `json:"volumeName"`
 
 	// Capacity is the storage capacity of the backing PersistentVolume.

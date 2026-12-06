@@ -151,6 +151,15 @@ func TestOriginalReclaimPolicy(t *testing.T) {
 	}
 }
 
+func TestRestoreTarget(t *testing.T) {
+	if got := RestoreTarget("orig", ""); got != "orig" {
+		t.Errorf("RestoreTarget(orig, empty) = %q, want orig", got)
+	}
+	if got := RestoreTarget("orig", "custom"); got != "custom" {
+		t.Errorf("RestoreTarget(orig, custom) = %q, want custom", got)
+	}
+}
+
 func TestRetention(t *testing.T) {
 	const platform = 7 * 24 * time.Hour
 

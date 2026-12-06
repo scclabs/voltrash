@@ -56,8 +56,6 @@ rules:
   - delete
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - workspace.scclabs.dev
