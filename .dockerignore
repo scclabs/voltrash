@@ -12,6 +12,8 @@
 !cmd
 !internal
 
-# Exclude test files from the build context
+# Exclude CLI-only packages and test files from the manager build context
+cmd/kubectl-voltrash
+internal/cli
 **/*_test.go
 

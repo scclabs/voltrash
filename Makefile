@@ -60,12 +60,12 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes.
 	"$(GOLANGCI_LINT)" run --fix
 
 .PHONY: test
-test: manifests generate fmt vet setup-envtest ## Run the tests against envtest.
-	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test ./... -coverprofile cover.out
+test: manifests generate fmt vet setup-envtest ## Run the tests against envtest with the race detector.
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -race ./... -coverprofile cover.out
 
 .PHONY: build
 build: manifests generate fmt vet ## Build the manager binary.
-	go build -o bin/manager cmd/main.go
+	go build -trimpath -ldflags="-s -w" -o bin/manager ./cmd
 
 CLI_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 CLI_COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
@@ -73,11 +73,11 @@ CLI_DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
 .PHONY: build-cli
 build-cli: fmt vet ## Build the kubectl-voltrash CLI plugin binary.
-	go build -ldflags "-s -w -X main.version=$(CLI_VERSION) -X main.commit=$(CLI_COMMIT) -X main.date=$(CLI_DATE)" -o bin/kubectl-voltrash ./cmd/kubectl-voltrash
+	go build -trimpath -ldflags "-s -w -X main.version=$(CLI_VERSION) -X main.commit=$(CLI_COMMIT) -X main.date=$(CLI_DATE)" -o bin/kubectl-voltrash ./cmd/kubectl-voltrash
 
 .PHONY: run
 run: manifests generate fmt vet ## Run the operator from your host against the current kubeconfig context.
-	go run ./cmd/main.go --default-retention "$(DEFAULT_RETENTION)"
+	go run ./cmd --default-retention "$(DEFAULT_RETENTION)"
 
 PLATFORMS ?= linux/amd64,linux/arm64
 
@@ -97,8 +97,18 @@ docker-push: ## Push the manager image.
 
 HELM ?= helm
 CHART_DIR ?= charts/voltrash
-CHART_VERSION ?= $(shell v=$$(git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --abbrev=0 2>/dev/null | sed 's/^v//'); if [ -n "$$v" ]; then printf '%s' "$$v"; else awk '/^version:/{print $$2; exit}' $(CHART_DIR)/Chart.yaml; fi)
+CHART_VERSION ?= $(shell awk '/^version:/{print $$2; exit}' $(CHART_DIR)/Chart.yaml)
 CHART_REPO ?= oci://ghcr.io/scclabs/charts
+
+.PHONY: verify-rbac-parity
+verify-rbac-parity: ## Verify Helm ClusterRole base rules match generated config/rbac/role.yaml.
+	@diff -u \
+		<(awk '/^rules:/{flag=1;next} flag' config/rbac/role.yaml) \
+		<(awk '/^rules:/{flag=1;next} /{{- if/{exit} flag' $(CHART_DIR)/templates/clusterrole.yaml)
+
+.PHONY: verify-generated
+verify-generated: manifests generate fmt verify-rbac-parity ## Verify generated manifests, deepcopy, formatting, and RBAC parity are up to date.
+	@git diff --exit-code api/ cmd/ internal/ config/crd/ config/rbac/ $(CHART_DIR)/crds/
 
 .PHONY: helm-lint
 helm-lint: ## Lint the Helm chart.

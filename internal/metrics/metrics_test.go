@@ -65,6 +65,23 @@ func TestCollectorExportsAccurateGaugesAndOrphans(t *testing.T) {
 			StorageClassName: "fast",
 			Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
 		},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound},
+	})
+	// Bound PV transiently carrying trash=true during restore finish must NOT count as trashed/orphan.
+	col.ObservePV(&corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pv-bound-restoring",
+			Labels: map[string]string{
+				trash.LabelManaged: trash.ValueTrue,
+				trash.LabelTrash:   trash.ValueTrue,
+			},
+		},
+		Spec: corev1.PersistentVolumeSpec{
+			StorageClassName: "standard",
+			Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+			ClaimRef:         &corev1.ObjectReference{Namespace: "ns-a", Name: "restored"},
+		},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound},
 	})
 	// Active trashed PV with live TrashedVolume view.
 	pvLive := &corev1.PersistentVolume{
@@ -84,6 +101,7 @@ func TestCollectorExportsAccurateGaugesAndOrphans(t *testing.T) {
 			Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("2Gi")},
 			ClaimRef:         &corev1.ObjectReference{Namespace: "ns-a", Name: "data-0"},
 		},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
 	}
 	col.ObservePV(pvLive)
 	// Orphaned trashed PV whose namespace was deleted & recreated with new UID.
@@ -104,6 +122,7 @@ func TestCollectorExportsAccurateGaugesAndOrphans(t *testing.T) {
 			Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("4Gi")},
 			ClaimRef:         &corev1.ObjectReference{Namespace: "ns-reborn", Name: "secret"},
 		},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
 	})
 	// Orphaned trashed PV whose TrashedVolume view was manually deleted.
 	col.ObservePV(&corev1.PersistentVolume{
@@ -123,6 +142,26 @@ func TestCollectorExportsAccurateGaugesAndOrphans(t *testing.T) {
 			Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
 			ClaimRef:         &corev1.ObjectReference{Namespace: "ns-a", Name: "data-1"},
 		},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
+	})
+	// Orphaned trashed PV missing trashed-volume-uid (aligned with TrashReconciler fail-closed).
+	col.ObservePV(&corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pv-trashed-empty-tvuid",
+			Labels: map[string]string{
+				trash.LabelManaged: trash.ValueTrue,
+				trash.LabelTrash:   trash.ValueTrue,
+			},
+			Annotations: map[string]string{
+				trash.AnnotationNamespaceUID: "uid-ns-a",
+			},
+		},
+		Spec: corev1.PersistentVolumeSpec{
+			StorageClassName: "standard",
+			Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+			ClaimRef:         &corev1.ObjectReference{Namespace: "ns-a", Name: "data-missing-uid"},
+		},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
 	})
 	// Active TrashedVolume in Trashed phase.
 	tvLive := &voltrashv1alpha1.TrashedVolume{
@@ -161,18 +200,19 @@ voltrash_expiry_paused 0
 # HELP voltrash_managed_volumes Current number of PersistentVolumes managed by voltrash.
 # TYPE voltrash_managed_volumes gauge
 voltrash_managed_volumes{storageclass="fast"} 3
-voltrash_managed_volumes{storageclass="standard"} 1
+voltrash_managed_volumes{storageclass="standard"} 3
 # HELP voltrash_orphan_trashed_bytes Total storage capacity in bytes of orphaned trashed PersistentVolumes.
 # TYPE voltrash_orphan_trashed_bytes gauge
 voltrash_orphan_trashed_bytes{storageclass="fast"} 1.073741824e+09
-voltrash_orphan_trashed_bytes{storageclass="standard"} 4.294967296e+09
+voltrash_orphan_trashed_bytes{storageclass="standard"} 5.36870912e+09
 # HELP voltrash_orphan_trashed_volumes Current number of trashed PersistentVolumes without an active owning TrashedVolume view.
 # TYPE voltrash_orphan_trashed_volumes gauge
 voltrash_orphan_trashed_volumes{storageclass="fast"} 1
-voltrash_orphan_trashed_volumes{storageclass="standard"} 1
+voltrash_orphan_trashed_volumes{storageclass="standard"} 2
 # HELP voltrash_trashed_bytes Total storage capacity in bytes of PersistentVolumes currently in the trash.
 # TYPE voltrash_trashed_bytes gauge
 voltrash_trashed_bytes{namespace="ns-a",storageclass="fast"} 3.221225472e+09
+voltrash_trashed_bytes{namespace="ns-a",storageclass="standard"} 1.073741824e+09
 voltrash_trashed_bytes{namespace="ns-reborn",storageclass="standard"} 4.294967296e+09
 # HELP voltrash_trashed_volume_objects Current number of TrashedVolume resources by status phase.
 # TYPE voltrash_trashed_volume_objects gauge
@@ -181,6 +221,7 @@ voltrash_trashed_volume_objects{phase="Unknown"} 1
 # HELP voltrash_trashed_volumes Current number of PersistentVolumes in the trash.
 # TYPE voltrash_trashed_volumes gauge
 voltrash_trashed_volumes{namespace="ns-a",storageclass="fast"} 2
+voltrash_trashed_volumes{namespace="ns-a",storageclass="standard"} 1
 voltrash_trashed_volumes{namespace="ns-reborn",storageclass="standard"} 1
 `
 	if err := testutil.GatherAndCompare(reg, strings.NewReader(want)); err != nil {
@@ -193,10 +234,25 @@ voltrash_trashed_volumes{namespace="ns-reborn",storageclass="standard"} 1
 		t.Fatalf("orphan_trashed_volumes{fast} after TV delete = %v, want 2", got)
 	}
 
+	// Re-observing tvLive resolves the orphan back down to 1.
+	col.ObserveTrashedVolume(tvLive)
+	if got := mustSingleMetricValue(t, reg, "voltrash_orphan_trashed_volumes", "fast"); got != 1 {
+		t.Fatalf("orphan_trashed_volumes{fast} after TV restore = %v, want 1", got)
+	}
+
+	// Deleting ns-a promotes pvLive to orphan too.
+	col.DeleteNamespace(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", UID: "uid-ns-a"}})
+	if got := mustSingleMetricValue(t, reg, "voltrash_orphan_trashed_volumes", "fast"); got != 2 {
+		t.Fatalf("orphan_trashed_volumes{fast} after NS delete = %v, want 2", got)
+	}
+
 	// Removing PV via tombstone cleans up managed & trashed gauges without drift.
 	col.DeletePV(toolscache.DeletedFinalStateUnknown{Obj: pvLive})
 	if got := mustSingleMetricValue(t, reg, "voltrash_managed_volumes", "fast"); got != 2 {
 		t.Fatalf("managed_volumes{fast} after PV delete = %v, want 2", got)
+	}
+	if got := mustSingleMetricValue(t, reg, "voltrash_orphan_trashed_volumes", "fast"); got != 1 {
+		t.Fatalf("orphan_trashed_volumes{fast} after PV delete = %v, want 1", got)
 	}
 }
 
@@ -256,7 +312,7 @@ func TestCollectorSuppressesGaugesOnStandbyReplica(t *testing.T) {
 }
 
 func TestCollectorExportsOverdueExpiringSoonAndPausedGauges(t *testing.T) {
-	baseNow := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	baseNow := time.Date(2026, 12, 1, 12, 0, 30, 0, time.UTC)
 	col := NewCollector(
 		nil,
 		WithExpiryPaused(true),
@@ -286,17 +342,22 @@ func TestCollectorExportsOverdueExpiringSoonAndPausedGauges(t *testing.T) {
 				Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
 				ClaimRef:         &corev1.ObjectReference{Namespace: "ns-a", Name: name},
 			},
+			Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
 		}
 	}
 
 	// Strictly overdue (expire < now).
 	col.ObservePV(mkTrashed("pv-overdue-1", "fast", baseNow.Add(-time.Hour).Format(time.RFC3339)))
-	// Exactly at expiry boundary (expire == now -> overdue).
+	// Exactly at expiry boundary (expire == now -> overdue, inside boundary minute).
 	col.ObservePV(mkTrashed("pv-overdue-eq", "fast", baseNow.Format(time.RFC3339)))
+	// 1 second after now (inside same boundary minute -> expiring soon, NOT overdue).
+	col.ObservePV(mkTrashed("pv-soon-same-min", "fast", baseNow.Add(time.Second).Format(time.RFC3339)))
 	// Expiring soon (now < expire <= now+24h).
 	col.ObservePV(mkTrashed("pv-soon-1", "fast", baseNow.Add(2*time.Hour).Format(time.RFC3339)))
 	// Exactly at threshold boundary (expire == now+24h -> expiring soon).
 	col.ObservePV(mkTrashed("pv-soon-eq", "standard", baseNow.Add(24*time.Hour).Format(time.RFC3339)))
+	// 1 second past threshold boundary (inside same boundary minute -> NOT expiring soon).
+	col.ObservePV(mkTrashed("pv-past-soon-same-min", "standard", baseNow.Add(24*time.Hour+time.Second).Format(time.RFC3339)))
 	// Far future (expire > now+24h -> neither overdue nor expiring soon).
 	col.ObservePV(mkTrashed("pv-future", "standard", baseNow.Add(48*time.Hour).Format(time.RFC3339)))
 	// Missing/malformed expireAt -> neither overdue nor expiring soon.
@@ -309,7 +370,7 @@ func TestCollectorExportsOverdueExpiringSoonAndPausedGauges(t *testing.T) {
 	const want = `
 # HELP voltrash_expiring_soon_volumes Current number of trashed PersistentVolumes expiring within the configured expiring-soon threshold.
 # TYPE voltrash_expiring_soon_volumes gauge
-voltrash_expiring_soon_volumes{storageclass="fast"} 1
+voltrash_expiring_soon_volumes{storageclass="fast"} 2
 voltrash_expiring_soon_volumes{storageclass="standard"} 1
 # HELP voltrash_expiry_paused Whether automatic expiration reclamation is paused (1 for paused, 0 for active).
 # TYPE voltrash_expiry_paused gauge
@@ -356,6 +417,24 @@ voltrash_overdue_trashed_volumes{storageclass="fast"} 1
 	}
 }
 
+func TestRegisterPreInitializesOperationsTotal(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	Register(reg)
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, fam := range fams {
+		if fam.GetName() == "voltrash_operations_total" {
+			found = len(fam.GetMetric())
+		}
+	}
+	if found < len(knownOperationResults) {
+		t.Fatalf("expected at least %d pre-initialized operation series, got %d", len(knownOperationResults), found)
+	}
+}
+
 func TestRecordOperationIncrementsCounter(t *testing.T) {
 	for _, tc := range []struct{ op, res string }{
 		{OpPurge, ResultSuccess},
@@ -374,38 +453,49 @@ func TestRecordOperationIncrementsCounter(t *testing.T) {
 }
 
 func BenchmarkCollector(b *testing.B) {
-	for _, n := range []int{100, 10000} {
-		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
-			col := NewCollector(nil)
+	baseNow := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for _, n := range []int{100, 10000, 100000} {
+		b.Run(fmt.Sprintf("AllTrashed_N=%d", n), func(b *testing.B) {
+			col := NewCollector(
+				nil,
+				WithExpiringSoonThreshold(24*time.Hour),
+				WithNow(func() time.Time { return baseNow }),
+			)
 			col.ObserveNamespace(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-bench", UID: "ns-uid-1"}})
+			expStr := baseNow.Add(12 * time.Hour).Format(time.RFC3339)
 			for i := range n {
-				labels := map[string]string{trash.LabelManaged: trash.ValueTrue}
-				ann := map[string]string{trash.AnnotationNamespaceUID: "ns-uid-1"}
-				if i%100 == 0 {
-					labels[trash.LabelTrash] = trash.ValueTrue
-					ann[trash.AnnotationTrashedVolumeUID] = fmt.Sprintf("tv-uid-%05d", i)
-					col.ObserveTrashedVolume(&voltrashv1alpha1.TrashedVolume{
-						ObjectMeta: metav1.ObjectMeta{
-							Name:      fmt.Sprintf("tv-%05d", i),
-							Namespace: "ns-bench",
-							UID:       types.UID(fmt.Sprintf("tv-uid-%05d", i)),
-						},
-						Status: voltrashv1alpha1.TrashedVolumeStatus{
-							Phase: voltrashv1alpha1.TrashedVolumePhaseTrashed,
-						},
-					})
-				}
+				tvUID := types.UID(fmt.Sprintf("tv-uid-%06d", i))
+				pvName := fmt.Sprintf("pv-%06d", i)
+				col.ObserveTrashedVolume(&voltrashv1alpha1.TrashedVolume{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      fmt.Sprintf("tv-%06d", i),
+						Namespace: "ns-bench",
+						UID:       tvUID,
+					},
+					Spec: voltrashv1alpha1.TrashedVolumeSpec{VolumeName: pvName},
+					Status: voltrashv1alpha1.TrashedVolumeStatus{
+						Phase: voltrashv1alpha1.TrashedVolumePhaseTrashed,
+					},
+				})
 				col.ObservePV(&corev1.PersistentVolume{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:        fmt.Sprintf("pv-%05d", i),
-						Labels:      labels,
-						Annotations: ann,
+						Name: pvName,
+						Labels: map[string]string{
+							trash.LabelManaged: trash.ValueTrue,
+							trash.LabelTrash:   trash.ValueTrue,
+						},
+						Annotations: map[string]string{
+							trash.AnnotationNamespaceUID:     "ns-uid-1",
+							trash.AnnotationTrashedVolumeUID: string(tvUID),
+							trash.AnnotationExpireAt:         expStr,
+						},
 					},
 					Spec: corev1.PersistentVolumeSpec{
 						StorageClassName: "fast-csi",
 						Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
-						ClaimRef:         &corev1.ObjectReference{Namespace: "ns-bench", Name: fmt.Sprintf("pvc-%05d", i)},
+						ClaimRef:         &corev1.ObjectReference{Namespace: "ns-bench", Name: fmt.Sprintf("pvc-%06d", i)},
 					},
+					Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
 				})
 			}
 

@@ -64,7 +64,6 @@ rules:
   verbs:
   - get
   - patch
-  - update
 {{- if and .Values.metrics.enabled .Values.metrics.secure }}
 - apiGroups:
   - authentication.k8s.io

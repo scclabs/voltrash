@@ -37,8 +37,18 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Verify generated manifests, deepcopy, and RBAC parity
+        run: make verify-generated
+
       - name: Run unit and envtest integration tests
         run: make test
+
+      - name: Verify CLI decoupling from controller-runtime
+        run: |
+          if go list -deps ./cmd/kubectl-voltrash | grep -q 'sigs.k8s.io/controller-runtime'; then
+            echo "kubectl-voltrash must not depend on controller-runtime" >&2
+            exit 1
+          fi
 
       - name: Build manager and CLI binaries
         run: |
@@ -64,8 +74,10 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run golangci-lint
-        run: make lint
+      - name: Verify golangci-lint configuration and run linter
+        run: |
+          make lint-config
+          make lint
 
   helm:
     name: Helm lint and template
@@ -88,13 +100,18 @@ jobs:
       - name: Render Helm chart with default values
         run: make helm-template >/dev/null
 
-      - name: Render Helm chart with production options enabled
+      - name: Render Helm chart with production options and safety guardrails
         run: |
           helm template voltrash charts/voltrash --namespace voltrash-system \
             --set leaderElection=true \
             --set replicas=2 \
             --set pauseExpiry=true \
             --set expiringSoonThreshold=12h \
+            --set image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+            --set tuning.kubeAPIQPS=100 \
+            --set tuning.kubeAPIBurst=200 \
+            --set tuning.maxConcurrentReconciles=8 \
+            --set tuning.enableHTTP2=true \
             --set 'protection.includeStorageClasses={fast,standard}' \
             --set 'protection.excludeStorageClasses={ephemeral}' \
             --set 'protection.excludeNamespaces={kube-system,kube-public}' \
@@ -104,13 +121,32 @@ jobs:
             --set quota.exceededPolicy=evict-oldest \
             --set priorityClassName=system-cluster-critical \
             --set podDisruptionBudget.enabled=true \
+            --set podDisruptionBudget.maxUnavailable=1 \
             --set networkPolicy.enabled=true \
+            --set networkPolicy.metricsIngressPodSelector.matchLabels.app=prometheus \
+            --set 'networkPolicy.egress[0].ports[0].port=443' \
+            --set 'networkPolicy.egress[0].ports[0].protocol=TCP' \
+            --set metrics.port=9443 \
+            --set metrics.certSecretName=voltrash-metrics-tls \
             --set metrics.serviceMonitor.enabled=true \
+            --set metrics.serviceMonitor.authorization.type=Bearer \
+            --set metrics.serviceMonitor.authorization.credentials.name=prom-token \
+            --set metrics.serviceMonitor.authorization.credentials.key=token \
             --set metrics.prometheusRule.enabled=true >/dev/null
           helm template voltrash charts/voltrash --namespace voltrash-system \
             --set metrics.enabled=false \
+            --set rbac.aggregateToDefaultRoles=false \
+            --set gomemlimit="" \
             --set networkPolicy.enabled=true >/dev/null
           helm template voltrash charts/voltrash --namespace voltrash-system \
             --set metrics.secure=false \
             --set networkPolicy.enabled=true \
             --set metrics.serviceMonitor.enabled=true >/dev/null
+          helm template very-long-release-name-fifty-one-chars-for-voltrash charts/voltrash \
+            --namespace voltrash-system --set leaderElection=true >/dev/null
+          # Guardrail negative checks
+          ! helm template voltrash charts/voltrash --set replicas=2 --set leaderElection=false >/dev/null 2>&1
+          ! helm template voltrash charts/voltrash --set metrics.port=8081 >/dev/null 2>&1
+          ! helm template voltrash charts/voltrash --set replicas=1 --set podDisruptionBudget.enabled=true >/dev/null 2>&1
+          ! helm template voltrash charts/voltrash --set replicas=2 --set leaderElection=true --set podDisruptionBudget.enabled=true --set podDisruptionBudget.minAvailable=2 >/dev/null 2>&1
+          ! helm template voltrash charts/voltrash --set replicas=2 --set leaderElection=true --set podDisruptionBudget.enabled=true --set podDisruptionBudget.maxUnavailable=0 >/dev/null 2>&1

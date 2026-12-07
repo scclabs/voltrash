@@ -923,16 +923,31 @@ func TestRestoreMetadataDefenseInDepthAndSearchableLabels(t *testing.T) {
 		t.Fatalf("unexpected restored PVC annotations: %v", pvc.Annotations)
 	}
 
-	// isAuthenticView rejects pre-created TVs containing restoreLabels or restoreAnnotations.
+	// isAuthenticView rejects pre-created TVs containing restoreLabels, restoreAnnotations,
+	// finalizers, or forged expireAt/trashedAt timestamps.
 	preTV := buildTrashedVolume(pvShort, "my-claim-12345678", now, now.Add(24*time.Hour))
 	preTV.Spec.RestoreLabels = map[string]string{"team": "spoof"}
-	if isAuthenticView(preTV, pvShort) {
+	if isAuthenticView(preTV, pvShort, now, now.Add(24*time.Hour)) {
 		t.Fatal("isAuthenticView must reject pre-created TV with restoreLabels")
 	}
 	preTV.Spec.RestoreLabels = nil
 	preTV.Spec.RestoreAnnotations = map[string]string{"note": "spoof"}
-	if isAuthenticView(preTV, pvShort) {
+	if isAuthenticView(preTV, pvShort, now, now.Add(24*time.Hour)) {
 		t.Fatal("isAuthenticView must reject pre-created TV with restoreAnnotations")
+	}
+	preTV.Spec.RestoreAnnotations = nil
+	preTV.Finalizers = []string{"attacker.example.com/hold"}
+	if isAuthenticView(preTV, pvShort, now, now.Add(24*time.Hour)) {
+		t.Fatal("isAuthenticView must reject pre-created TV with finalizers")
+	}
+	preTV.Finalizers = nil
+	preTV.Spec.ExpireAt = metav1.NewTime(now.Add(10 * 24 * time.Hour))
+	if isAuthenticView(preTV, pvShort, now, now.Add(24*time.Hour)) {
+		t.Fatal("isAuthenticView must reject pre-created TV with forged expireAt")
+	}
+	preTV.Spec.ExpireAt = metav1.NewTime(now.Add(24 * time.Hour))
+	if !isAuthenticView(preTV, pvShort, now, now.Add(24*time.Hour)) {
+		t.Fatal("isAuthenticView must accept matching authentic view")
 	}
 }
 

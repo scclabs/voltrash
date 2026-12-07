@@ -14,15 +14,15 @@ spec:
     - name: {{ include "voltrash.fullname" . }}.rules
       rules:
         - alert: VoltrashOverdueTrashedVolumes
-          expr: sum(voltrash_overdue_trashed_volumes) > 0
+          expr: sum(voltrash_overdue_trashed_volumes) > 0 and on() max(voltrash_expiry_paused) == 0
           for: {{ .Values.metrics.prometheusRule.overdueFor }}
           labels:
             severity: warning
           annotations:
             summary: "Voltrash has overdue trashed volumes awaiting reclamation"
-            description: "{{`{{ $value }}`}} trashed PersistentVolume(s) are past their expire-at timestamp. Check whether --pause-expiry is enabled or inspect controller logs for reclamation errors."
+            description: "{{`{{ $value }}`}} trashed PersistentVolume(s) are past their expire-at timestamp while automatic expiry is active. Inspect controller logs for reclamation errors."
         - alert: VoltrashExpiryPaused
-          expr: voltrash_expiry_paused == 1
+          expr: max(voltrash_expiry_paused) == 1
           for: {{ .Values.metrics.prometheusRule.pausedFor }}
           labels:
             severity: warning

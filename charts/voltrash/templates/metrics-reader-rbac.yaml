@@ -2,7 +2,7 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "voltrash.fullname" . }}-metrics-reader
+  name: {{ include "voltrash.suffixedName" (list . "-metrics-reader") }}
   labels:
     {{- include "voltrash.labels" . | nindent 4 }}
 rules:

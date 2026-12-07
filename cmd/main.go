@@ -22,11 +22,14 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -39,6 +42,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -48,6 +52,8 @@ import (
 	"github.com/scclabs/voltrash/internal/metrics"
 	"github.com/scclabs/voltrash/internal/trash"
 )
+
+const defaultExpiryJitter = 2 * time.Minute
 
 var (
 	scheme   = runtime.NewScheme()
@@ -64,6 +70,9 @@ func init() {
 
 type managerFlags struct {
 	metricsAddr              string
+	metricsCertPath          string
+	metricsCertName          string
+	metricsCertKey           string
 	probeAddr                string
 	defaultRetentionRaw      string
 	maxRetentionRaw          string
@@ -102,6 +111,12 @@ func bindFlags(f *managerFlags) {
 	flag.StringVar(&f.metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to. "+
 			"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
+	flag.StringVar(&f.metricsCertPath, "metrics-cert-path", "",
+		"The directory containing the metrics server TLS certificate and key (optional; uses self-signed cert when empty).")
+	flag.StringVar(&f.metricsCertName, "metrics-cert-name", "tls.crt",
+		"The name of the metrics server TLS certificate file inside --metrics-cert-path.")
+	flag.StringVar(&f.metricsCertKey, "metrics-cert-key", "tls.key",
+		"The name of the metrics server TLS key file inside --metrics-cert-path.")
 	flag.StringVar(&f.probeAddr, "health-probe-bind-address", ":8081",
 		"The address the probe endpoint binds to.")
 	flag.StringVar(&f.defaultRetentionRaw, "default-retention", "168h",
@@ -195,12 +210,45 @@ func validateFlags(f *managerFlags) (parsedConfig, error) {
 		return cfg, fmt.Errorf("invalid --max-concurrent-reconciles %d: must be at least 1",
 			f.maxConcurrentReconciles)
 	}
+	if f.metricsCertPath != "" &&
+		(strings.TrimSpace(f.metricsCertName) == "" || strings.TrimSpace(f.metricsCertKey) == "") {
+		return cfg, fmt.Errorf(
+			"invalid metrics TLS cert configuration: --metrics-cert-name and --metrics-cert-key " +
+				"must be non-empty when --metrics-cert-path is set",
+		)
+	}
 
 	cfg.includeStorageClasses = trash.ParseCSVSet(f.includeStorageClassesRaw)
 	cfg.excludeStorageClasses = trash.ParseCSVSet(f.excludeStorageClassesRaw)
 	cfg.excludeNamespaces = trash.ParseCSVSet(f.excludeNamespacesRaw)
 	return cfg, nil
 }
+
+type cacheSyncReadiness struct {
+	waitForSync func(context.Context) bool
+	synced      atomic.Bool
+}
+
+func (c *cacheSyncReadiness) Start(ctx context.Context) error {
+	if c.waitForSync(ctx) {
+		c.synced.Store(true)
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func (c *cacheSyncReadiness) NeedLeaderElection() bool {
+	return false
+}
+
+func (c *cacheSyncReadiness) Check(_ *http.Request) error {
+	if !c.synced.Load() {
+		return errors.New("informer caches not synced yet")
+	}
+	return nil
+}
+
+var _ manager.LeaderElectionRunnable = (*cacheSyncReadiness)(nil)
 
 func main() {
 	var f managerFlags
@@ -227,11 +275,15 @@ func main() {
 		setupLog.Info("Automatic expiration reclamation is paused by operator configuration")
 	}
 
+	tlsOpts := []func(*tls.Config){
+		func(c *tls.Config) {
+			c.MinVersion = tls.VersionTLS12
+		},
+	}
 	// HTTP/2 is disabled unless asked for, to be safe from the HTTP/2 Stream
 	// Cancellation and Rapid Reset CVEs. See:
 	// - https://github.com/advisories/GHSA-qppj-fm5r-hxr3
 	// - https://github.com/advisories/GHSA-4374-p667-p6c8
-	var tlsOpts []func(*tls.Config)
 	if !f.enableHTTP2 {
 		tlsOpts = append(tlsOpts, func(c *tls.Config) {
 			setupLog.Info("Disabling HTTP/2")
@@ -244,6 +296,11 @@ func main() {
 		SecureServing: f.secureMetrics,
 		TLSOpts:       tlsOpts,
 	}
+	if f.metricsCertPath != "" {
+		metricsServerOptions.CertDir = f.metricsCertPath
+		metricsServerOptions.CertName = f.metricsCertName
+		metricsServerOptions.KeyName = f.metricsCertKey
+	}
 	if f.secureMetrics {
 		// Protects the metrics endpoint with authn/authz; see
 		// https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/metrics/filters
@@ -255,12 +312,16 @@ func main() {
 	restCfg.Burst = f.kubeAPIBurst
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
-		Scheme:                 scheme,
-		Cache:                  controller.CacheOptions(controller.WithNamespaceSelector(cfg.namespaceSelector)),
-		Metrics:                metricsServerOptions,
-		HealthProbeBindAddress: f.probeAddr,
-		LeaderElection:         f.enableLeaderElection,
-		LeaderElectionID:       "voltrash.scclabs.dev",
+		Scheme: scheme,
+		Cache: controller.CacheOptions(
+			controller.WithNamespaceSelector(cfg.namespaceSelector),
+			controller.WithProtectionScope(cfg.includeStorageClasses, cfg.excludeStorageClasses, cfg.excludeNamespaces),
+		),
+		Metrics:                       metricsServerOptions,
+		HealthProbeBindAddress:        f.probeAddr,
+		LeaderElection:                f.enableLeaderElection,
+		LeaderElectionID:              "voltrash.scclabs.dev",
+		LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
@@ -288,6 +349,7 @@ func main() {
 		AllowPurge:                    f.allowPurge,
 		PauseExpiry:                   f.pauseExpiry,
 		ExpiringSoonThreshold:         cfg.expiringSoonThreshold,
+		ExpiryJitter:                  defaultExpiryJitter,
 		MaxTrashedVolumesPerNamespace: cfg.maxTrashedVolumesPerNS,
 		MaxTrashedBytesPerNamespace:   cfg.maxTrashedBytesPerNS,
 		QuotaExceededPolicy:           cfg.quotaExceededPolicy,
@@ -307,13 +369,20 @@ func main() {
 		setupLog.Error(err, "Failed to set up metrics collector")
 		os.Exit(1)
 	}
-	ctrlmetrics.Registry.MustRegister(collector)
+	metrics.Register(ctrlmetrics.Registry, collector)
 
+	readiness := &cacheSyncReadiness{
+		waitForSync: mgr.GetCache().WaitForCacheSync,
+	}
+	if err := mgr.Add(readiness); err != nil {
+		setupLog.Error(err, "Failed to add cache sync readiness runnable")
+		os.Exit(1)
+	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	if err := mgr.AddReadyzCheck("readyz", readiness.Check); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
 	}

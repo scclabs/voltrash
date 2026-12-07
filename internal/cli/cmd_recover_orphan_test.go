@@ -27,10 +27,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
 	"github.com/scclabs/voltrash/internal/trash"
@@ -39,53 +38,34 @@ import (
 func TestRecoverOrphanSuccessAndSafety(t *testing.T) {
 	t.Run("recovers-deleted-namespace-orphan-atomically-and-preserves-invariants", func(t *testing.T) {
 		targetNS := makeNS("recovery-ns", "ns-target-uid", false)
-		// Already expired orphan PV to also verify expire-at safety bump.
 		orphanPV := makeTrashedPV("pv-orphan-1", "deleted-ns", "db-0", "old-claim-uid", "old-ns-uid",
 			"db-0-oldclaim", string(trash.AbandonedUID), fixedNow.Add(-1*time.Hour))
 
 		var capturedPatch []byte
-		var pvDeleted bool
-		funcs := interceptor.Funcs{
-			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-				if pvc, ok := obj.(*corev1.PersistentVolumeClaim); ok && pvc.UID == "" {
-					pvc.UID = "new-pvc-uid-999"
-				}
-				return c.Create(ctx, obj, opts...)
+		hooks := fakeHooks{
+			createPVC: func(_ string, pvc *corev1.PersistentVolumeClaim) error {
+				pvc.UID = "new-pvc-uid-999"
+				return nil
 			},
-			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-				if _, ok := obj.(*corev1.PersistentVolume); ok {
-					var err error
-					capturedPatch, err = patch.Data(obj)
-					if err != nil {
-						return err
-					}
-				}
-				return c.Patch(ctx, obj, patch, opts...)
-			},
-			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				if _, ok := obj.(*corev1.PersistentVolume); ok {
-					pvDeleted = true
-				}
-				return c.Delete(ctx, obj, opts...)
+			patchPV: func(_ string, patch []byte) error {
+				capturedPatch = append([]byte(nil), patch...)
+				return nil
 			},
 		}
 
-		h := newTestHarness(t, "default", funcs, targetNS, orphanPV)
+		h := newTestHarness(t, "default", hooks, targetNS, orphanPV)
 		err := h.app.Run(context.Background(), []string{
 			"recover-orphan", "pv-orphan-1",
 			"--to-namespace", "recovery-ns",
 			"--claim-name", "db-recovered",
 			"--label", "env=dr",
 			"--annotation", "ticket=INC-42",
+			"-y",
 		})
 		if err != nil {
 			t.Fatalf("recover-orphan error = %v", err)
 		}
-		if pvDeleted {
-			t.Fatal("recover-orphan must NEVER delete PersistentVolume")
-		}
 
-		// Verify raw PV patch carried optimistic RV lock and cleared claimRef.resourceVersion.
 		var raw map[string]any
 		if err := json.Unmarshal(capturedPatch, &raw); err != nil {
 			t.Fatalf("unmarshal pv patch: %v", err)
@@ -100,9 +80,8 @@ func TestRecoverOrphanSuccessAndSafety(t *testing.T) {
 			t.Fatalf("expected claimRef.resourceVersion=null in merge patch, got exists=%v val=%v", exists, rvVal)
 		}
 
-		// Verify created PVC uses authoritative PV spec + user metadata.
-		pvc := &corev1.PersistentVolumeClaim{}
-		if err := h.c.Get(context.Background(), types.NamespacedName{Namespace: "recovery-ns", Name: "db-recovered"}, pvc); err != nil {
+		pvc, err := h.c.GetPVC(context.Background(), "recovery-ns", "db-recovered")
+		if err != nil {
 			t.Fatalf("get recovered pvc: %v", err)
 		}
 		if pvc.Spec.VolumeName != "pv-orphan-1" {
@@ -121,9 +100,8 @@ func TestRecoverOrphanSuccessAndSafety(t *testing.T) {
 			t.Fatalf("missing restored-from annotation: %v", pvc.Annotations)
 		}
 
-		// Verify updated PV satisfies TrashReconciler / ProtectReconciler invariants.
-		updatedPV := &corev1.PersistentVolume{}
-		if err := h.c.Get(context.Background(), types.NamespacedName{Name: "pv-orphan-1"}, updatedPV); err != nil {
+		updatedPV, err := h.c.GetPV(context.Background(), "pv-orphan-1")
+		if err != nil {
 			t.Fatalf("get updated pv: %v", err)
 		}
 		if !trash.IsManaged(updatedPV.Labels) || !trash.IsTrashed(updatedPV.Labels) {
@@ -150,31 +128,54 @@ func TestRecoverOrphanSuccessAndSafety(t *testing.T) {
 		}
 	})
 
-	t.Run("refuses-non-orphan-without-force-and-allows-with-force", func(t *testing.T) {
+	t.Run("prompts-for-cross-namespace-and-skips-prompt-for-same-namespace", func(t *testing.T) {
+		sameNS := makeNS("team-a", "ns-new-uid", false)
+		otherNS := makeNS("team-b", "ns-b-uid", false)
+		orphanSame := makeTrashedPV("pv-same", "team-a", "db-0", "c1", "ns-old-uid", "db-0-1", string(trash.AbandonedUID), fixedNow.Add(time.Hour))
+		orphanCross := makeTrashedPV("pv-cross", "team-a", "db-1", "c2", "ns-old-uid", "db-1-1", string(trash.AbandonedUID), fixedNow.Add(time.Hour))
+
+		h := newTestHarness(t, "default", fakeHooks{}, sameNS, otherNS, orphanSame, orphanCross)
+
+		// Same-namespace orphan recovery succeeds without -y and reuses targetNS (only 1 GetNamespace call).
+		if err := h.app.Run(context.Background(), []string{"recover-orphan", "pv-same", "--to-namespace", "team-a"}); err != nil {
+			t.Fatalf("same-namespace recover-orphan error = %v", err)
+		}
+		if h.c.hooks.countGetNS != 1 {
+			t.Fatalf("expected targetNS reused inside inspectPVOrphan (1 GetNamespace), got %d", h.c.hooks.countGetNS)
+		}
+
+		// Cross-namespace recovery requires confirmation without -y.
+		err := h.app.Run(context.Background(), []string{"recover-orphan", "pv-cross", "--to-namespace", "team-b"})
+		if err == nil || !strings.Contains(err.Error(), "no confirmation received") {
+			t.Fatalf("expected confirmation prompt for cross-namespace recovery, got %v", err)
+		}
+		if !strings.Contains(h.err.String(), "Cross-namespace recovery") {
+			t.Fatalf("expected cross-namespace caution on stderr:\n%s", h.err.String())
+		}
+	})
+
+	t.Run("refuses-non-orphan-without-force-and-allows-with-force-and-yes", func(t *testing.T) {
 		origNS := makeNS("tenant-a", "ns-a-uid", false)
 		targetNS := makeNS("tenant-b", "ns-b-uid", false)
 		activeTV := makeTV("tenant-a", "db-0-11111111", "db-0", "pv-live", "standard", "10Gi", "live-tv-uid",
 			fixedNow.Add(-1*time.Hour), fixedNow.Add(48*time.Hour), voltrashv1alpha1.TrashedVolumePhaseTrashed)
 		livePV := makeTrashedPV("pv-live", "tenant-a", "db-0", "claim-live", "ns-a-uid", "db-0-11111111", "live-tv-uid", fixedNow.Add(48*time.Hour))
 
-		h := newTestHarness(t, "default", interceptor.Funcs{}, origNS, targetNS, activeTV, livePV)
+		h := newTestHarness(t, "default", fakeHooks{}, origNS, targetNS, activeTV, livePV)
 
-		err := h.app.Run(context.Background(), []string{"recover-orphan", "pv-live", "--to-namespace", "tenant-b"})
+		err := h.app.Run(context.Background(), []string{"recover-orphan", "pv-live", "--to-namespace", "tenant-b", "-y"})
 		if err == nil || !strings.Contains(err.Error(), "is not orphaned") {
 			t.Fatalf("expected refusal for non-orphan PV, got %v", err)
 		}
-		// Ensure no PVC was created on refusal.
-		checkPVC := &corev1.PersistentVolumeClaim{}
-		if err := h.c.Get(context.Background(), types.NamespacedName{Namespace: "tenant-b", Name: "db-0"}, checkPVC); !apierrors.IsNotFound(err) {
+		if _, err := h.c.GetPVC(context.Background(), "tenant-b", "db-0"); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected no PVC created when refusing non-orphan, got %v", err)
 		}
 
-		// Explicit --force bypasses orphan check and defaults --claim-name to pv.Spec.ClaimRef.Name.
-		if err := h.app.Run(context.Background(), []string{"recover-orphan", "pv-live", "--to-namespace", "tenant-b", "--force"}); err != nil {
-			t.Fatalf("recover-orphan --force error = %v", err)
+		if err := h.app.Run(context.Background(), []string{"recover-orphan", "pv-live", "--to-namespace", "tenant-b", "--force", "-y"}); err != nil {
+			t.Fatalf("recover-orphan --force -y error = %v", err)
 		}
-		if err := h.c.Get(context.Background(), types.NamespacedName{Namespace: "tenant-b", Name: "db-0"}, checkPVC); err != nil {
-			t.Fatalf("expected PVC created with --force, got %v", err)
+		if _, err := h.c.GetPVC(context.Background(), "tenant-b", "db-0"); err != nil {
+			t.Fatalf("expected PVC created with --force -y, got %v", err)
 		}
 	})
 
@@ -192,9 +193,15 @@ func TestRecoverOrphanSuccessAndSafety(t *testing.T) {
 		nonTrashPV := makeTrashedPV("pv-nontrash", "gone", "db-0", "c1", "n1", "t1", string(trash.AbandonedUID), fixedNow.Add(time.Hour))
 		delete(nonTrashPV.Labels, trash.LabelTrash)
 
+		zeroCapPV := makeTrashedPV("pv-zerocap", "gone", "db-0", "c1", "n1", "t1", string(trash.AbandonedUID), fixedNow.Add(time.Hour))
+		zeroCapPV.Spec.Capacity[corev1.ResourceStorage] = resource.MustParse("0")
+
+		noModesPV := makeTrashedPV("pv-nomodes", "gone", "db-0", "c1", "n1", "t1", string(trash.AbandonedUID), fixedNow.Add(time.Hour))
+		noModesPV.Spec.AccessModes = nil
+
 		validOrphan := makeTrashedPV("pv-ok", "gone", "db-0", "c1", "n1", "t1", string(trash.AbandonedUID), fixedNow.Add(time.Hour))
 
-		h := newTestHarness(t, "default", interceptor.Funcs{}, targetNS, termNS, existingPVC, boundPV, unmanagedPV, nonTrashPV, validOrphan)
+		h := newTestHarness(t, "default", fakeHooks{}, targetNS, termNS, existingPVC, boundPV, unmanagedPV, nonTrashPV, zeroCapPV, noModesPV, validOrphan)
 
 		cases := []struct {
 			name    string
@@ -202,9 +209,12 @@ func TestRecoverOrphanSuccessAndSafety(t *testing.T) {
 			wantErr string
 		}{
 			{name: "missing-to-namespace", args: []string{"recover-orphan", "pv-ok"}, wantErr: "--to-namespace is required"},
+			{name: "invalid-to-namespace", args: []string{"recover-orphan", "pv-ok", "--to-namespace", "BAD_NS"}, wantErr: "invalid namespace"},
 			{name: "bound-pv", args: []string{"recover-orphan", "pv-bound", "--to-namespace", "target"}, wantErr: "must be in Released phase"},
 			{name: "unmanaged-pv", args: []string{"recover-orphan", "pv-unmanaged", "--to-namespace", "target"}, wantErr: "not managed"},
 			{name: "non-trashed-pv", args: []string{"recover-orphan", "pv-nontrash", "--to-namespace", "target"}, wantErr: "not marked as trashed"},
+			{name: "zero-capacity-pv", args: []string{"recover-orphan", "pv-zerocap", "--to-namespace", "target"}, wantErr: "no positive storage capacity"},
+			{name: "no-access-modes-pv", args: []string{"recover-orphan", "pv-nomodes", "--to-namespace", "target"}, wantErr: "no accessModes"},
 			{name: "missing-target-ns", args: []string{"recover-orphan", "pv-ok", "--to-namespace", "does-not-exist"}, wantErr: "not found"},
 			{name: "terminating-target-ns", args: []string{"recover-orphan", "pv-ok", "--to-namespace", "terminating"}, wantErr: "is terminating"},
 			{name: "existing-target-pvc", args: []string{"recover-orphan", "pv-ok", "--to-namespace", "target"}, wantErr: "already exists"},
@@ -220,74 +230,65 @@ func TestRecoverOrphanSuccessAndSafety(t *testing.T) {
 		}
 	})
 
-	t.Run("rolls-back-created-pvc-on-pv-patch-conflict", func(t *testing.T) {
+	t.Run("rolls-back-created-pvc-with-uid-and-rv-on-pv-patch-conflict", func(t *testing.T) {
 		targetNS := makeNS("recovery-ns", "ns-target-uid", false)
 		orphanPV := makeTrashedPV("pv-conflict", "deleted-ns", "db-0", "c1", "n1", "t1", string(trash.AbandonedUID), fixedNow.Add(time.Hour))
 
-		funcs := interceptor.Funcs{
-			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-				if pvc, ok := obj.(*corev1.PersistentVolumeClaim); ok && pvc.UID == "" {
-					pvc.UID = "rollback-pvc-uid"
-				}
-				return c.Create(ctx, obj, opts...)
+		var rollbackPre *metav1.Preconditions
+		hooks := fakeHooks{
+			createPVC: func(_ string, pvc *corev1.PersistentVolumeClaim) error {
+				pvc.UID = "rollback-pvc-uid"
+				return nil
 			},
-			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-				if _, ok := obj.(*corev1.PersistentVolume); ok {
-					return apierrors.NewConflict(schema.GroupResource{Resource: "persistentvolumes"}, obj.GetName(), errors.New("resourceVersion mismatch"))
-				}
-				return c.Patch(ctx, obj, patch, opts...)
+			patchPV: func(name string, _ []byte) error {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "persistentvolumes"}, name, errors.New("resourceVersion mismatch"))
 			},
-		}
-
-		h := newTestHarness(t, "default", funcs, targetNS, orphanPV)
-		err := h.app.Run(context.Background(), []string{"recover-orphan", "pv-conflict", "--to-namespace", "recovery-ns"})
-		if err == nil || !apierrors.IsConflict(err) {
-			t.Fatalf("expected conflict error, got %v", err)
-		}
-
-		checkPVC := &corev1.PersistentVolumeClaim{}
-		if getErr := h.c.Get(context.Background(), types.NamespacedName{Namespace: "recovery-ns", Name: "db-0"}, checkPVC); !apierrors.IsNotFound(getErr) {
-			t.Fatalf("expected newly created PVC to be rolled back after PV conflict, got %v", getErr)
-		}
-	})
-
-	t.Run("wait-succeeds-when-pvc-and-pv-bind", func(t *testing.T) {
-		targetNS := makeNS("recovery-ns", "ns-target-uid", false)
-		orphanPV := makeTrashedPV("pv-wait", "deleted-ns", "db-0", "c1", "n1", "t1", string(trash.AbandonedUID), fixedNow.Add(time.Hour))
-
-		var wg sync.WaitGroup
-		funcs := interceptor.Funcs{
-			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-				if pvc, ok := obj.(*corev1.PersistentVolumeClaim); ok && pvc.UID == "" {
-					pvc.UID = "bound-pvc-uid"
-				}
-				return c.Create(ctx, obj, opts...)
-			},
-			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-				if err := c.Patch(ctx, obj, patch, opts...); err != nil {
-					return err
-				}
-				if _, ok := obj.(*corev1.PersistentVolume); ok {
-					wg.Go(func() {
-						time.Sleep(10 * time.Millisecond)
-						curPVC := &corev1.PersistentVolumeClaim{}
-						if err := c.Get(context.Background(), types.NamespacedName{Namespace: "recovery-ns", Name: "db-0"}, curPVC); err == nil {
-							curPVC.Status.Phase = corev1.ClaimBound
-							_ = c.Status().Update(context.Background(), curPVC)
-						}
-						curPV := &corev1.PersistentVolume{}
-						if err := c.Get(context.Background(), types.NamespacedName{Name: "pv-wait"}, curPV); err == nil {
-							curPV.Status.Phase = corev1.VolumeBound
-							_ = c.Status().Update(context.Background(), curPV)
-						}
-					})
-				}
+			deletePVC: func(_, _ string, opts metav1.DeleteOptions) error {
+				rollbackPre = opts.Preconditions
 				return nil
 			},
 		}
 
-		h := newTestHarness(t, "default", funcs, targetNS, orphanPV)
-		err := h.app.Run(context.Background(), []string{"recover-orphan", "pv-wait", "--to-namespace", "recovery-ns", "--wait", "--timeout", "2s"})
+		h := newTestHarness(t, "default", hooks, targetNS, orphanPV)
+		err := h.app.Run(context.Background(), []string{"recover-orphan", "pv-conflict", "--to-namespace", "recovery-ns", "-y"})
+		if err == nil || !apierrors.IsConflict(err) {
+			t.Fatalf("expected conflict error, got %v", err)
+		}
+		if rollbackPre == nil || rollbackPre.UID == nil || *rollbackPre.UID != "rollback-pvc-uid" || rollbackPre.ResourceVersion == nil || *rollbackPre.ResourceVersion == "" {
+			t.Fatalf("expected rollback delete to carry UID + ResourceVersion preconditions, got %+v", rollbackPre)
+		}
+		if _, getErr := h.c.GetPVC(context.Background(), "recovery-ns", "db-0"); !apierrors.IsNotFound(getErr) {
+			t.Fatalf("expected newly created PVC to be rolled back after PV conflict, got %v", getErr)
+		}
+	})
+
+	t.Run("wait-succeeds-via-watch-when-pvc-and-pv-bind-with-matching-uid", func(t *testing.T) {
+		targetNS := makeNS("recovery-ns", "ns-target-uid", false)
+		orphanPV := makeTrashedPV("pv-wait", "deleted-ns", "db-0", "c1", "n1", "t1", string(trash.AbandonedUID), fixedNow.Add(time.Hour))
+
+		var wg sync.WaitGroup
+		var h *testHarness
+		hooks := fakeHooks{
+			createPVC: func(_ string, pvc *corev1.PersistentVolumeClaim) error {
+				pvc.UID = "bound-pvc-uid"
+				return nil
+			},
+			patchPV: func(_ string, _ []byte) error {
+				wg.Go(func() {
+					time.Sleep(10 * time.Millisecond)
+					h.c.mutatePVC("recovery-ns", "db-0", func(cur *corev1.PersistentVolumeClaim) {
+						cur.Status.Phase = corev1.ClaimBound
+					})
+					h.c.mutatePV("pv-wait", func(cur *corev1.PersistentVolume) {
+						cur.Status.Phase = corev1.VolumeBound
+					})
+				})
+				return nil
+			},
+		}
+
+		h = newTestHarness(t, "default", hooks, targetNS, orphanPV)
+		err := h.app.Run(context.Background(), []string{"recover-orphan", "pv-wait", "--to-namespace", "recovery-ns", "-y", "--wait", "--timeout", "2s"})
 		wg.Wait()
 		if err != nil {
 			t.Fatalf("recover-orphan --wait error = %v", err)

@@ -13,6 +13,8 @@ spec:
     - path: /metrics
       port: https # Ensure this is the name of the port that exposes HTTPS metrics
       scheme: https
+      # For Prometheus Operator deployments using a dedicated Secret token,
+      # replace bearerTokenFile with authorization: {type: Bearer, credentials: {name: <secret>, key: token}}.
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       tlsConfig:
         # Replace insecureSkipVerify with proper CA verification when serving

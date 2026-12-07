@@ -1,6 +1,6 @@
 voltrash {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
-It protects dynamically provisioned PersistentVolumes by switching them to
+It protects PersistentVolumes with Delete reclaim policy by switching them to
 Retain while Bound, creates TrashedVolume (vt) records when claims are deleted,
 supports self-service restoration, retention extension (max {{ .Values.maxRetention }}),
 immediate purge (allowPurge={{ .Values.allowPurge }}), and automatic expiry
@@ -20,5 +20,5 @@ Check the operator:
   kubectl get vt -A
 {{- if .Values.metrics.enabled }}
 
-Metrics service: {{ include "voltrash.fullname" . }}-metrics.{{ .Release.Namespace }}.svc:{{ include "voltrash.metricsPort" . }} ({{ include "voltrash.metricsScheme" . }})
+Metrics service: {{ include "voltrash.suffixedName" (list . "-metrics") }}.{{ .Release.Namespace }}.svc:{{ include "voltrash.metricsPort" . }} ({{ include "voltrash.metricsScheme" . }})
 {{- end }}

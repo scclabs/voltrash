@@ -27,6 +27,8 @@ func defaultTestFlags() managerFlags {
 	return managerFlags{
 		defaultRetentionRaw:      "168h",
 		maxRetentionRaw:          "720h",
+		metricsCertName:          "tls.crt",
+		metricsCertKey:           "tls.key",
 		allowPurge:               true,
 		pauseExpiry:              false,
 		expiringSoonThresholdRaw: "24h",
@@ -91,6 +93,8 @@ func TestValidateFlagsRejectsInvalidInputs(t *testing.T) {
 		{"invalid kube-api-qps", func(f *managerFlags) { f.kubeAPIQPS = 0 }},
 		{"invalid kube-api-burst", func(f *managerFlags) { f.kubeAPIBurst = 0 }},
 		{"invalid max-concurrent-reconciles", func(f *managerFlags) { f.maxConcurrentReconciles = 0 }},
+		{"empty metrics-cert-name when path set", func(f *managerFlags) { f.metricsCertPath = "/certs"; f.metricsCertName = "" }},
+		{"empty metrics-cert-key when path set", func(f *managerFlags) { f.metricsCertPath = "/certs"; f.metricsCertKey = "" }},
 	}
 
 	for _, tt := range tests {

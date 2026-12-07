@@ -136,7 +136,12 @@ spec:
                   rule: self.all(k, size(k) >= 1 && size(k) <= 317 && size(self[k])
                     <= 1024 && !k.startsWith('voltrash.scclabs.dev/') && !k.startsWith('kubernetes.io/')
                     && !k.startsWith('k8s.io/') && !k.startsWith('pv.kubernetes.io/')
-                    && !k.startsWith('volume.kubernetes.io/') && !k.startsWith('volume.beta.kubernetes.io/'))
+                    && !k.startsWith('volume.kubernetes.io/') && !k.startsWith('volume.beta.kubernetes.io/')
+                    && !k.startsWith('beta.kubernetes.io/') && !k.startsWith('alpha.kubernetes.io/')
+                    && !k.startsWith('storage.k8s.io/') && !k.startsWith('csi.storage.k8s.io/')
+                    && !k.startsWith('snapshot.storage.kubernetes.io/') && !k.startsWith('node.kubernetes.io/')
+                    && !k.startsWith('topology.kubernetes.io/') && !k.startsWith('security.kubernetes.io/')
+                    && !k.startsWith('serviceaccount.kubernetes.io/'))
               restoreClaimName:
                 description: RestoreClaimName optionally overrides ClaimName when
                   restoring the volume.
@@ -158,7 +163,12 @@ spec:
                   rule: self.all(k, size(k) >= 1 && size(k) <= 317 && size(self[k])
                     <= 63 && !k.startsWith('voltrash.scclabs.dev/') && !k.startsWith('kubernetes.io/')
                     && !k.startsWith('k8s.io/') && !k.startsWith('pv.kubernetes.io/')
-                    && !k.startsWith('volume.kubernetes.io/') && !k.startsWith('volume.beta.kubernetes.io/'))
+                    && !k.startsWith('volume.kubernetes.io/') && !k.startsWith('volume.beta.kubernetes.io/')
+                    && !k.startsWith('beta.kubernetes.io/') && !k.startsWith('alpha.kubernetes.io/')
+                    && !k.startsWith('storage.k8s.io/') && !k.startsWith('csi.storage.k8s.io/')
+                    && !k.startsWith('snapshot.storage.kubernetes.io/') && !k.startsWith('node.kubernetes.io/')
+                    && !k.startsWith('topology.kubernetes.io/') && !k.startsWith('security.kubernetes.io/')
+                    && !k.startsWith('serviceaccount.kubernetes.io/'))
               storageClassName:
                 description: StorageClassName is the storage class of the backing
                   PersistentVolume.
