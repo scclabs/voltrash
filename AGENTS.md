@@ -34,4 +34,4 @@ make run          # 基于当前 kubeconfig 上下文在本地运行
 
 ## 发布工作流
 
-推送 `v<major>.<minor>.<patch>` 标签将触发 `.github/workflows/release.yml` 构建多架构镜像 `ghcr.io/scclabs/voltrash:<version>` 与 OCI Helm Chart `oci://ghcr.io/scclabs/charts/voltrash:<version>`。
+推送 `v<major>.<minor>.<patch>` 标签将触发 `.github/workflows/release.yml` 构建多架构镜像 `ghcr.io/scclabs/voltrash:<version>`、推送 OCI Helm Chart `oci://ghcr.io/scclabs/charts/voltrash:<version>` 并自动创建对应的 GitHub Release。

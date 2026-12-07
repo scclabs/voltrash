@@ -21,6 +21,8 @@ make helm-lint     # 校验 Helm Chart
 make helm-template # 渲染 Helm Chart 默认模板
 make build         # 构建 bin/manager
 make run           # 基于当前 kubeconfig 上下文在本地运行
+make docker-build  # 构建容器镜像（可指定 PLATFORM=linux/amd64 跨架构交叉编译）
+make docker-buildx # 通过 buildx 构建并推送多架构镜像（默认 linux/amd64,linux/arm64）
 ```
 
 修改 `api/v1alpha1/*_types.go` 或 RBAC 注解后，运行 `make manifests generate` 重新生成并同步 `charts/voltrash/crds/`。日志遵循 Kubernetes 规范：首字母大写、结尾不加句号、明确指明资源类型、键值对成对平衡。
@@ -31,3 +33,4 @@ make run           # 基于当前 kubeconfig 上下文在本地运行
 
 1. 使用 `ko` 构建并推送多架构容器镜像 `ghcr.io/scclabs/voltrash:<version>`（`linux/amd64`、`linux/arm64`）。
 2. 校验、打包并推送 Helm Chart 至 `oci://ghcr.io/scclabs/charts/voltrash:<version>`。
+3. 自动创建对应的 GitHub Release（`v<version>`），生成变更说明并附带镜像与 Chart 地址。
