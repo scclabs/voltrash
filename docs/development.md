@@ -23,7 +23,7 @@ make lint          # 运行 golangci-lint
 make helm-lint     # 校验 Helm Chart
 make helm-template # 渲染 Helm Chart 默认模板
 make build         # 构建 bin/manager
-go build -o bin/kubectl-voltrash ./cmd/kubectl-voltrash # 构建 kubectl-voltrash CLI 插件
+make build-cli     # 构建 bin/kubectl-voltrash CLI 插件
 make run           # 基于当前 kubeconfig 上下文在本地运行
 make docker-build  # 构建容器镜像（可指定 PLATFORM=linux/amd64 跨架构交叉编译）
 make docker-buildx # 通过 buildx 构建并推送多架构镜像（默认 linux/amd64,linux/arm64）

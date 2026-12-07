@@ -43,7 +43,7 @@ jobs:
       - name: Build manager and CLI binaries
         run: |
           make build
-          go build -o bin/kubectl-voltrash ./cmd/kubectl-voltrash
+          make build-cli
           go build ./...
 
   lint:

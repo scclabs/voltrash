@@ -67,6 +67,14 @@ test: manifests generate fmt vet setup-envtest ## Run the tests against envtest.
 build: manifests generate fmt vet ## Build the manager binary.
 	go build -o bin/manager cmd/main.go
 
+CLI_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+CLI_COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+CLI_DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+
+.PHONY: build-cli
+build-cli: fmt vet ## Build the kubectl-voltrash CLI plugin binary.
+	go build -ldflags "-s -w -X main.version=$(CLI_VERSION) -X main.commit=$(CLI_COMMIT) -X main.date=$(CLI_DATE)" -o bin/kubectl-voltrash ./cmd/kubectl-voltrash
+
 .PHONY: run
 run: manifests generate fmt vet ## Run the operator from your host against the current kubeconfig context.
 	go run ./cmd/main.go --default-retention "$(DEFAULT_RETENTION)"
