@@ -18,10 +18,10 @@ package controller
 
 import (
 	"context"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -30,36 +30,64 @@ import (
 )
 
 const (
-	// IndexTrashedVolumeRestoreTarget indexes restoring TrashedVolumes by
-	// target claim name (scoped by namespace in controller-runtime cache) for
-	// O(1) lookup on PVC deletion.
-	IndexTrashedVolumeRestoreTarget = "voltrash.restoreTarget"
+	// IndexPVByClaim indexes Bound managed/Delete PersistentVolumes by
+	// "<claimNamespace>/<claimName>" for O(1) lookup when a skip-labeled PVC
+	// changes.
+	IndexPVByClaim = "voltrash.pv.claim"
 
-	// IndexPVCRestoredFrom indexes restored PVCs by TrashedVolume name
-	// (scoped by namespace in controller-runtime cache) for O(1) stale-claim cleanup.
-	IndexPVCRestoredFrom = "voltrash.restoredFrom"
-
-	annotationPrefix = "voltrash.scclabs.dev/"
+	// IndexPVByClaimNamespace indexes Bound managed/Delete PersistentVolumes by
+	// claim namespace for O(1) lookup when a Namespace's trash=skip label changes.
+	IndexPVByClaimNamespace = "voltrash.pv.claimNamespace"
 )
 
-// CacheOptions returns controller-runtime cache options tuned for large
-// clusters (10k-100k PVs/PVCs) by stripping ManagedFields, last-applied
-// annotations, and heavy unused PV/PVC/Namespace fields from informer memory.
+var skipPVCSelector = labels.SelectorFromSet(labels.Set{
+	trash.LabelTrash: trash.ValueSkip,
+})
+
+func newNamespaceMeta() *metav1.PartialObjectMetadata {
+	return &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+	}
+}
+
+func newPVCMeta() *metav1.PartialObjectMetadata {
+	return &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaim"},
+	}
+}
+
+// CacheOptions returns controller-runtime cache options tuned for very large
+// clusters (10k-100k+ PVs/PVCs):
+//   - PersistentVolumeClaim informer uses a server-side trash=skip label
+//     selector and metadata-only projection, avoiding caching 99.9%+ of PVCs.
+//   - Namespace informer uses metadata-only projection, stripping Spec/Status
+//     on the API server before transfer.
+//   - PersistentVolume and TrashedVolume transforms strip all unused metadata,
+//     labels, annotations, and spec/status fields (and drop storage spec fields
+//     on Bound/static PVs).
+//   - DefaultUnsafeDisableDeepCopy eliminates per-Get/List DeepCopy overhead
+//     because controllers never mutate cached objects (all PV writes use raw
+//     merge patches to fresh targets).
+//   - ReaderFailOnMissingInformer guarantees no accidental full typed PVC or
+//     Namespace informer can start silently.
 func CacheOptions() cache.Options {
 	return cache.Options{
-		DefaultTransform: stripCommonMetadata,
+		DefaultTransform:             stripCommonMetadata,
+		DefaultUnsafeDisableDeepCopy: new(true),
+		ReaderFailOnMissingInformer:  true,
 		ByObject: map[client.Object]cache.ByObject{
 			&corev1.PersistentVolume{}: {
 				Transform: transformPV,
 			},
 			&corev1.PersistentVolumeClaim{}: {
-				Transform: transformPVC,
+				Label:     skipPVCSelector,
+				Transform: transformSkipPVC,
 			},
 			&corev1.Namespace{}: {
 				Transform: transformNamespace,
 			},
 			&voltrashv1alpha1.TrashedVolume{}: {
-				Transform: stripCommonMetadata,
+				Transform: transformTrashedVolume,
 			},
 		},
 	}
@@ -67,12 +95,66 @@ func CacheOptions() cache.Options {
 
 func stripCommonMetadata(obj any) (any, error) {
 	if m, ok := obj.(metav1.Object); ok {
-		m.SetManagedFields(nil)
-		if ann := m.GetAnnotations(); ann != nil {
-			delete(ann, corev1.LastAppliedConfigAnnotation)
+		if m.GetManagedFields() != nil {
+			m.SetManagedFields(nil)
 		}
+		m.SetFinalizers(nil)
+		m.SetOwnerReferences(nil)
+		m.SetGenerateName("")
+		m.SetGeneration(0)
+		m.SetCreationTimestamp(metav1.Time{})
 	}
 	return obj, nil
+}
+
+func keepPVLabels(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	managed := in[trash.LabelManaged]
+	trashed := in[trash.LabelTrash]
+	if managed == "" && trashed == "" {
+		return nil
+	}
+	out := make(map[string]string, 2)
+	if managed != "" {
+		out[trash.LabelManaged] = managed
+	}
+	if trashed != "" {
+		out[trash.LabelTrash] = trashed
+	}
+	return out
+}
+
+func keepPVAnnotations(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, k := range [...]string{
+		trash.AnnotationOriginalReclaimPolicy,
+		trash.AnnotationNamespaceUID,
+		trash.AnnotationTrashedAt,
+		trash.AnnotationExpireAt,
+		trash.AnnotationTrashedVolume,
+		trash.AnnotationTrashedVolumeUID,
+		trash.AnnotationClaimUID,
+	} {
+		if v := in[k]; v != "" {
+			if out == nil {
+				out = make(map[string]string, 4)
+			}
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func keepSkipLabel(in map[string]string) map[string]string {
+	if v := in[trash.LabelTrash]; v == trash.ValueSkip {
+		return map[string]string{trash.LabelTrash: v}
+	}
+	return nil
 }
 
 func transformPV(obj any) (any, error) {
@@ -81,89 +163,135 @@ func transformPV(obj any) (any, error) {
 	if !ok {
 		return obj, nil
 	}
-	pv.Spec.PersistentVolumeSource = corev1.PersistentVolumeSource{}
-	pv.Spec.NodeAffinity = nil
-	pv.Spec.MountOptions = nil
-	pv.Status = corev1.PersistentVolumeStatus{
-		Phase: pv.Status.Phase,
+
+	phase := pv.Status.Phase
+	policy := pv.Spec.PersistentVolumeReclaimPolicy
+	keptLabels := keepPVLabels(pv.Labels)
+	managed := trash.IsManaged(keptLabels)
+
+	pv.Status = corev1.PersistentVolumeStatus{Phase: phase}
+
+	// Unmanaged static/non-Delete PVs are never acted on; retain only the bare
+	// minimum needed by predicates and identity checks.
+	if !managed && (phase != corev1.VolumeBound || policy != corev1.PersistentVolumeReclaimDelete) {
+		pv.UID = ""
+		pv.Labels = nil
+		pv.Annotations = nil
+		pv.Spec = corev1.PersistentVolumeSpec{
+			PersistentVolumeReclaimPolicy: policy,
+		}
+		return pv, nil
+	}
+
+	pv.Labels = keptLabels
+	pv.Annotations = keepPVAnnotations(pv.Annotations)
+
+	var claimRef *corev1.ObjectReference
+	if ref := pv.Spec.ClaimRef; ref != nil {
+		claimRef = &corev1.ObjectReference{
+			Namespace: ref.Namespace,
+			Name:      ref.Name,
+			UID:       ref.UID,
+		}
+		if phase != corev1.VolumeBound {
+			claimRef.ResourceVersion = ref.ResourceVersion
+		}
+	}
+
+	// Bound PVs never need UID or storage sizing/modes/class while Bound; when
+	// a PV transitions to Released, the API server delivers the complete object.
+	if phase == corev1.VolumeBound {
+		pv.UID = ""
+		pv.Spec = corev1.PersistentVolumeSpec{
+			PersistentVolumeReclaimPolicy: policy,
+			ClaimRef:                      claimRef,
+		}
+		return pv, nil
+	}
+
+	var capacity corev1.ResourceList
+	if q, ok := pv.Spec.Capacity[corev1.ResourceStorage]; ok {
+		capacity = corev1.ResourceList{corev1.ResourceStorage: q}
+	}
+	pv.Spec = corev1.PersistentVolumeSpec{
+		Capacity:                      capacity,
+		AccessModes:                   pv.Spec.AccessModes,
+		PersistentVolumeReclaimPolicy: policy,
+		StorageClassName:              pv.Spec.StorageClassName,
+		VolumeMode:                    pv.Spec.VolumeMode,
+		ClaimRef:                      claimRef,
 	}
 	return pv, nil
 }
 
-func keepVoltrashAnnotations(annotations map[string]string) map[string]string {
-	if len(annotations) == 0 {
-		return nil
-	}
-	var kept map[string]string
-	for k, v := range annotations {
-		if strings.HasPrefix(k, annotationPrefix) {
-			if kept == nil {
-				kept = make(map[string]string, 2)
-			}
-			kept[k] = v
-		}
-	}
-	return kept
-}
-
-func transformPVC(obj any) (any, error) {
+func transformSkipPVC(obj any) (any, error) {
 	obj, _ = stripCommonMetadata(obj)
-	pvc, ok := obj.(*corev1.PersistentVolumeClaim)
-	if !ok {
-		return obj, nil
+	if m, ok := obj.(metav1.Object); ok {
+		m.SetLabels(keepSkipLabel(m.GetLabels()))
+		m.SetAnnotations(nil)
 	}
-	pvc.Annotations = keepVoltrashAnnotations(pvc.Annotations)
-	pvc.Spec = corev1.PersistentVolumeClaimSpec{
-		VolumeName: pvc.Spec.VolumeName,
+	if pvc, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+		pvc.Spec = corev1.PersistentVolumeClaimSpec{}
+		pvc.Status = corev1.PersistentVolumeClaimStatus{}
 	}
-	pvc.Status = corev1.PersistentVolumeClaimStatus{
-		Phase: pvc.Status.Phase,
-	}
-	return pvc, nil
+	return obj, nil
 }
 
 func transformNamespace(obj any) (any, error) {
 	obj, _ = stripCommonMetadata(obj)
-	ns, ok := obj.(*corev1.Namespace)
-	if !ok {
-		return obj, nil
+	if m, ok := obj.(metav1.Object); ok {
+		m.SetLabels(keepSkipLabel(m.GetLabels()))
+		var keptAnn map[string]string
+		if v := m.GetAnnotations()[trash.AnnotationRetention]; v != "" {
+			keptAnn = map[string]string{trash.AnnotationRetention: v}
+		}
+		m.SetAnnotations(keptAnn)
 	}
-	ns.Annotations = keepVoltrashAnnotations(ns.Annotations)
-	ns.Spec = corev1.NamespaceSpec{}
-	ns.Status = corev1.NamespaceStatus{}
-	return ns, nil
+	if ns, ok := obj.(*corev1.Namespace); ok {
+		ns.Spec = corev1.NamespaceSpec{}
+		ns.Status = corev1.NamespaceStatus{}
+	}
+	return obj, nil
 }
 
-// IndexTVRestoreTargetFunc extracts the field index key for restoring TrashedVolumes.
-func IndexTVRestoreTargetFunc(o client.Object) []string {
-	tv, ok := o.(*voltrashv1alpha1.TrashedVolume)
-	if !ok || !tv.Spec.Restore || tv.Spec.VolumeName == "" || !tv.DeletionTimestamp.IsZero() {
-		return nil
+func transformTrashedVolume(obj any) (any, error) {
+	obj, _ = stripCommonMetadata(obj)
+	if tv, ok := obj.(*voltrashv1alpha1.TrashedVolume); ok {
+		tv.Labels = nil
+		tv.Annotations = nil
 	}
-	target := trash.RestoreTarget(tv.Spec.ClaimName, tv.Spec.RestoreClaimName)
-	if target == "" {
-		return nil
-	}
-	return []string{target}
+	return obj, nil
 }
 
-// IndexPVCRestoredFromFunc extracts the field index key for restored PVCs.
-func IndexPVCRestoredFromFunc(o client.Object) []string {
-	pvc, ok := o.(*corev1.PersistentVolumeClaim)
-	if !ok {
+func isIndexableBoundPV(pv *corev1.PersistentVolume) bool {
+	if pv.Status.Phase != corev1.VolumeBound || pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Namespace == "" || pv.Spec.ClaimRef.Name == "" {
+		return false
+	}
+	return trash.IsManaged(pv.Labels) || pv.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimDelete
+}
+
+// IndexPVByClaimFunc indexes Bound managed/Delete PVs by "<claimNamespace>/<claimName>".
+func IndexPVByClaimFunc(o client.Object) []string {
+	pv, ok := o.(*corev1.PersistentVolume)
+	if !ok || !isIndexableBoundPV(pv) {
 		return nil
 	}
-	from := pvc.Annotations[trash.AnnotationRestoredFrom]
-	if from == "" {
+	return []string{pv.Spec.ClaimRef.Namespace + "/" + pv.Spec.ClaimRef.Name}
+}
+
+// IndexPVByClaimNamespaceFunc indexes Bound managed/Delete PVs by claim namespace.
+func IndexPVByClaimNamespaceFunc(o client.Object) []string {
+	pv, ok := o.(*corev1.PersistentVolume)
+	if !ok || !isIndexableBoundPV(pv) {
 		return nil
 	}
-	return []string{from}
+	return []string{pv.Spec.ClaimRef.Namespace}
 }
 
 // SetupFieldIndexes registers all O(1) field indexes used by voltrash controllers.
 func SetupFieldIndexes(ctx context.Context, indexer client.FieldIndexer) error {
-	if err := indexer.IndexField(ctx, &voltrashv1alpha1.TrashedVolume{}, IndexTrashedVolumeRestoreTarget, IndexTVRestoreTargetFunc); err != nil {
+	if err := indexer.IndexField(ctx, &corev1.PersistentVolume{}, IndexPVByClaim, IndexPVByClaimFunc); err != nil {
 		return err
 	}
-	return indexer.IndexField(ctx, &corev1.PersistentVolumeClaim{}, IndexPVCRestoredFrom, IndexPVCRestoredFromFunc)
+	return indexer.IndexField(ctx, &corev1.PersistentVolume{}, IndexPVByClaimNamespace, IndexPVByClaimNamespaceFunc)
 }

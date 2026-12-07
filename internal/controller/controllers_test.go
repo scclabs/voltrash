@@ -197,6 +197,38 @@ var _ = Describe("voltrash controllers", func() {
 				g.Expect(pv.Annotations).NotTo(HaveKey(trash.AnnotationOriginalReclaimPolicy))
 			}, timeout, interval).Should(Succeed())
 
+			// Removing trash=skip on a live PVC re-protects its PV.
+			pvc = readPVC("ns-plain", "skip-pvc")
+			patch = client.MergeFrom(pvc.DeepCopy())
+			delete(pvc.Labels, trash.LabelTrash)
+			Expect(k8sClient.Patch(ctx, pvc, patch)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				pv := readPV("pv-skip-pvc")
+				g.Expect(pv.Spec.PersistentVolumeReclaimPolicy).To(Equal(corev1.PersistentVolumeReclaimRetain))
+				g.Expect(pv.Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+			}, timeout, interval).Should(Succeed())
+
+			// Re-skipping and deleting the PVC keeps the PV unmanaged (Delete) and out of trash.
+			pvc = readPVC("ns-plain", "skip-pvc")
+			patch = client.MergeFrom(pvc.DeepCopy())
+			pvc.Labels = map[string]string{trash.LabelTrash: trash.ValueSkip}
+			Expect(k8sClient.Patch(ctx, pvc, patch)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				pv := readPV("pv-skip-pvc")
+				g.Expect(pv.Spec.PersistentVolumeReclaimPolicy).To(Equal(corev1.PersistentVolumeReclaimDelete))
+				g.Expect(pv.Labels).NotTo(HaveKey(trash.LabelManaged))
+			}, timeout, interval).Should(Succeed())
+
+			forceDeletePVCAndReleasePV("ns-plain", "skip-pvc", "pv-skip-pvc")
+			Consistently(func(g Gomega) {
+				pv := readPV("pv-skip-pvc")
+				g.Expect(pv.Spec.PersistentVolumeReclaimPolicy).To(Equal(corev1.PersistentVolumeReclaimDelete))
+				g.Expect(pv.Labels).NotTo(HaveKey(trash.LabelManaged))
+				g.Expect(pv.Labels).NotTo(HaveKey(trash.LabelTrash))
+			}, 1500*time.Millisecond, interval).Should(Succeed())
+
 			// Opt out at the Namespace level and verify toggle back restores protection.
 			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-skip"}}
 			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
@@ -307,6 +339,12 @@ var _ = Describe("voltrash controllers", func() {
 			badRestoreName := tv.DeepCopy()
 			badRestoreName.Spec.RestoreClaimName = "INVALID_NAME"
 			Expect(k8sClient.Update(ctx, badRestoreName)).NotTo(Succeed())
+
+			badVolumeMode := tv.DeepCopy()
+			badVolumeMode.Name = "bad-volume-mode"
+			badVolumeMode.ResourceVersion = ""
+			badVolumeMode.Spec.VolumeMode = corev1.PersistentVolumeMode("BogusMode")
+			Expect(k8sClient.Create(ctx, badVolumeMode)).NotTo(Succeed())
 
 			// Deleting the TrashedVolume must NOT cause it to be recreated.
 			Expect(k8sClient.Delete(ctx, readTV("ns-custom", tvName))).To(Succeed())
@@ -539,6 +577,133 @@ var _ = Describe("voltrash controllers", func() {
 				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-custom", Name: tvName}, &voltrashv1alpha1.TrashedVolume{})
 				return apierrors.IsNotFound(err)
 			}, timeout, interval).Should(BeTrue())
+		})
+
+		It("automatically resumes restoration once a conflicting PVC is deleted and preserves unrelated PV metadata", func() {
+			pvc := createBoundPair("ns-plain", "auto-resume", "pv-auto-resume", corev1.PersistentVolumeReclaimDelete)
+			// Add unrelated PV label and annotation to confirm raw merge patches preserve them.
+			pv := readPV("pv-auto-resume")
+			pvPatch := client.MergeFrom(pv.DeepCopy())
+			if pv.Labels == nil {
+				pv.Labels = map[string]string{}
+			}
+			if pv.Annotations == nil {
+				pv.Annotations = map[string]string{}
+			}
+			pv.Labels["custom.example.com/tier"] = "gold"
+			pv.Annotations["custom.example.com/owner"] = "team-a"
+			Expect(k8sClient.Patch(ctx, pv, pvPatch)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				cur := readPV("pv-auto-resume")
+				g.Expect(cur.Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+				g.Expect(cur.Labels).To(HaveKeyWithValue("custom.example.com/tier", "gold"))
+				g.Expect(cur.Annotations).To(HaveKeyWithValue("custom.example.com/owner", "team-a"))
+			}, timeout, interval).Should(Succeed())
+
+			forceDeletePVCAndReleasePV("ns-plain", "auto-resume", "pv-auto-resume")
+
+			tvName := trash.TrashedVolumeName("auto-resume", pvc.UID)
+			Eventually(func() error {
+				return k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-plain", Name: tvName}, &voltrashv1alpha1.TrashedVolume{})
+			}, timeout, interval).Should(Succeed())
+
+			// Occupy the target name, request restore, then delete the occupant.
+			occupant := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "auto-resume", Namespace: "ns-plain"},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					Resources: corev1.VolumeResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, occupant)).To(Succeed())
+
+			tv := readTV("ns-plain", tvName)
+			patch := client.MergeFrom(tv.DeepCopy())
+			tv.Spec.Restore = true
+			Expect(k8sClient.Patch(ctx, tv, patch)).To(Succeed())
+
+			Consistently(func(g Gomega) {
+				g.Expect(readPV("pv-auto-resume").Spec.ClaimRef.UID).NotTo(BeEmpty())
+			}, 1200*time.Millisecond, interval).Should(Succeed())
+
+			// Delete the conflicting claim and remove its pvc-protection finalizer.
+			Expect(k8sClient.Delete(ctx, occupant)).To(Succeed())
+			Eventually(func() error {
+				cur := &corev1.PersistentVolumeClaim{}
+				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-plain", Name: "auto-resume"}, cur)
+				if apierrors.IsNotFound(err) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if len(cur.Finalizers) > 0 {
+					cur.Finalizers = nil
+					if err := k8sClient.Update(ctx, cur); err != nil {
+						return err
+					}
+				}
+				return k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-plain", Name: "auto-resume"}, cur)
+			}, timeout, interval).Should(Satisfy(apierrors.IsNotFound))
+
+			// Backoff requeue automatically detects clearance and restores the claim.
+			Eventually(func(g Gomega) {
+				restored := &corev1.PersistentVolumeClaim{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-plain", Name: "auto-resume"}, restored)).To(Succeed())
+				g.Expect(restored.Spec.VolumeName).To(Equal("pv-auto-resume"))
+				g.Expect(restored.Annotations).To(HaveKeyWithValue(trash.AnnotationRestoredFrom, tvName))
+				curPV := &corev1.PersistentVolume{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "pv-auto-resume"}, curPV)).To(Succeed())
+				g.Expect(curPV.Labels).To(HaveKeyWithValue("custom.example.com/tier", "gold"))
+				g.Expect(curPV.Annotations).To(HaveKeyWithValue("custom.example.com/owner", "team-a"))
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("unmanages a restored PV when its namespace became trash=skip while trashed", func() {
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-restore-skip"}}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+			pvc := createBoundPair("ns-restore-skip", "rs-pvc", "pv-rs", corev1.PersistentVolumeReclaimDelete)
+			Eventually(func(g Gomega) {
+				g.Expect(readPV("pv-rs").Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+			}, timeout, interval).Should(Succeed())
+
+			forceDeletePVCAndReleasePV("ns-restore-skip", "rs-pvc", "pv-rs")
+
+			tvName := trash.TrashedVolumeName("rs-pvc", pvc.UID)
+			Eventually(func() error {
+				return k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-restore-skip", Name: tvName}, &voltrashv1alpha1.TrashedVolume{})
+			}, timeout, interval).Should(Succeed())
+
+			// Label the namespace trash=skip while the volume is in the trash.
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "ns-restore-skip"}, ns)).To(Succeed())
+			nsPatch := client.MergeFrom(ns.DeepCopy())
+			ns.Labels = map[string]string{trash.LabelTrash: trash.ValueSkip}
+			Expect(k8sClient.Patch(ctx, ns, nsPatch)).To(Succeed())
+
+			// Restore the volume.
+			tv := readTV("ns-restore-skip", tvName)
+			patch := client.MergeFrom(tv.DeepCopy())
+			tv.Spec.Restore = true
+			Expect(k8sClient.Patch(ctx, tv, patch)).To(Succeed())
+
+			Eventually(func() error {
+				return k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-restore-skip", Name: "rs-pvc"}, &corev1.PersistentVolumeClaim{})
+			}, timeout, interval).Should(Succeed())
+
+			simulatePVBind("ns-restore-skip", "rs-pvc", "pv-rs")
+
+			// Once finishRestore clears trash=true on the Bound PV, ProtectReconciler
+			// immediately honors the namespace's trash=skip label.
+			Eventually(func(g Gomega) {
+				cur := readPV("pv-rs")
+				g.Expect(cur.Labels).NotTo(HaveKey(trash.LabelTrash))
+				g.Expect(cur.Labels).NotTo(HaveKey(trash.LabelManaged))
+				g.Expect(cur.Spec.PersistentVolumeReclaimPolicy).To(Equal(corev1.PersistentVolumeReclaimDelete))
+			}, timeout, interval).Should(Succeed())
 		})
 	})
 

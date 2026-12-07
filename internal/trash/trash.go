@@ -11,6 +11,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -85,9 +86,9 @@ func IsSkipped(labels map[string]string) bool {
 	return labels[LabelTrash] == ValueSkip
 }
 
-// ExpireAtFrom parses the RFC3339 expiry timestamp from annotations.
-func ExpireAtFrom(annotations map[string]string) (time.Time, bool) {
-	if raw := annotations[AnnotationExpireAt]; raw != "" {
+// TimeFromAnnotation parses an RFC3339 timestamp from annotations[key].
+func TimeFromAnnotation(annotations map[string]string, key string) (time.Time, bool) {
+	if raw := annotations[key]; raw != "" {
 		if t, err := time.Parse(time.RFC3339, raw); err == nil {
 			return t, true
 		}
@@ -95,11 +96,16 @@ func ExpireAtFrom(annotations map[string]string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// ExpireAtFrom parses the RFC3339 expiry timestamp from annotations.
+func ExpireAtFrom(annotations map[string]string) (time.Time, bool) {
+	return TimeFromAnnotation(annotations, AnnotationExpireAt)
+}
+
 // OriginalReclaimPolicy returns the saved reclaim policy from annotations,
-// defaulting to Delete when absent.
+// allowing only Retain or Delete and defaulting to Delete otherwise.
 func OriginalReclaimPolicy(annotations map[string]string) corev1.PersistentVolumeReclaimPolicy {
-	if raw := annotations[AnnotationOriginalReclaimPolicy]; raw != "" {
-		return corev1.PersistentVolumeReclaimPolicy(raw)
+	if annotations[AnnotationOriginalReclaimPolicy] == string(corev1.PersistentVolumeReclaimRetain) {
+		return corev1.PersistentVolumeReclaimRetain
 	}
 	return corev1.PersistentVolumeReclaimDelete
 }
@@ -113,29 +119,32 @@ func RestoreTarget(claimName, restoreClaimName string) string {
 	return claimName
 }
 
-// TrashedVolumeName derives a deterministic, DNS-1123 valid TrashedVolume name
-// of at most 63 characters from the original PVC name and UID.
+// TrashedVolumeName derives a deterministic, DNS-1123 subdomain valid
+// TrashedVolume name of at most 63 characters from the original PVC name and UID.
 func TrashedVolumeName(claimName string, claimUID types.UID) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(string(claimUID)) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-			if b.Len() == uidSuffixLength {
-				break
-			}
+	var suffixBuf [uidSuffixLength]byte
+	n := 0
+	for i := 0; i < len(claimUID) && n < uidSuffixLength; i++ {
+		c := claimUID[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			suffixBuf[n] = c
+			n++
 		}
 	}
-	suffix := b.String()
+	suffix := string(suffixBuf[:n])
 	if suffix == "" {
 		suffix = "00000000"
 	}
 
 	maxPrefix := maxTrashedVolumeName - 1 - len(suffix)
-	prefix := strings.ToLower(claimName)
+	prefix := claimName
 	if len(prefix) > maxPrefix {
 		prefix = prefix[:maxPrefix]
 	}
-	prefix = strings.TrimRight(prefix, "-.")
+	prefix = strings.TrimRight(strings.ToLower(prefix), "-.")
 	if prefix == "" {
 		prefix = "pvc"
 	}
@@ -197,6 +206,21 @@ func ParseDuration(raw string) (time.Duration, error) {
 	return d, nil
 }
 
+// RetentionFromAnnotations parses the Namespace retention annotation from
+// annotations, falling back to defaultRetention (or DefaultRetention when
+// defaultRetention <= 0).
+func RetentionFromAnnotations(annotations map[string]string, defaultRetention time.Duration) time.Duration {
+	if defaultRetention <= 0 {
+		defaultRetention = DefaultRetention
+	}
+	if raw := annotations[AnnotationRetention]; raw != "" {
+		if d, err := ParseDuration(raw); err == nil {
+			return d
+		}
+	}
+	return defaultRetention
+}
+
 // Retention returns how long a volume trashed in namespace ns is kept: the
 // Namespace's voltrash.scclabs.dev/retention annotation when valid and positive,
 // else defaultRetention (or DefaultRetention when defaultRetention <= 0). A
@@ -205,17 +229,11 @@ func Retention(ctx context.Context, c client.Reader, ns string, defaultRetention
 	if defaultRetention <= 0 {
 		defaultRetention = DefaultRetention
 	}
-	nsObj := &corev1.Namespace{}
+	nsObj := &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+	}
 	if err := c.Get(ctx, types.NamespacedName{Name: ns}, nsObj); err != nil {
 		return defaultRetention, client.IgnoreNotFound(err)
 	}
-	raw := nsObj.Annotations[AnnotationRetention]
-	if raw == "" {
-		return defaultRetention, nil
-	}
-	d, err := ParseDuration(raw)
-	if err != nil {
-		return defaultRetention, nil
-	}
-	return d, nil
+	return RetentionFromAnnotations(nsObj.Annotations, defaultRetention), nil
 }

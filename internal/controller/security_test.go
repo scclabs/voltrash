@@ -53,8 +53,8 @@ func newSecurityClient(t *testing.T, objs ...client.Object) client.Client {
 	t.Helper()
 	return fake.NewClientBuilder().
 		WithScheme(newSecurityScheme(t)).
-		WithIndex(&voltrashv1alpha1.TrashedVolume{}, IndexTrashedVolumeRestoreTarget, IndexTVRestoreTargetFunc).
-		WithIndex(&corev1.PersistentVolumeClaim{}, IndexPVCRestoredFrom, IndexPVCRestoredFromFunc).
+		WithIndex(&corev1.PersistentVolume{}, IndexPVByClaim, IndexPVByClaimFunc).
+		WithIndex(&corev1.PersistentVolume{}, IndexPVByClaimNamespace, IndexPVByClaimNamespaceFunc).
 		WithObjects(objs...).
 		Build()
 }
@@ -337,7 +337,11 @@ func TestSecurityProtectBlocksCrossClaimVolumeSpoofing(t *testing.T) {
 
 	c := newSecurityClient(t, victimNS, attackerNS, pv, spoofPVC)
 	r := &ProtectReconciler{Client: c}
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns-attacker", Name: "spoof"}}); err != nil {
+	// Spoof PVC in ns-attacker must not match pv-victim via the PV claim index.
+	if matched := r.matchingBoundPVsForClaim(ctx, spoofPVC.Namespace, spoofPVC.Name, spoofPVC.UID); len(matched) != 0 {
+		t.Fatalf("spoof PVC matched PVs unexpectedly: %v", matched)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-victim"}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -351,53 +355,103 @@ func TestSecurityProtectBlocksCrossClaimVolumeSpoofing(t *testing.T) {
 }
 
 func TestCacheTransformsStripHeavyFieldsPreservingRequiredFields(t *testing.T) {
-	pv := makeRealisticPV(1)
-	if _, err := transformPV(pv); err != nil {
+	// Bound managed PV drops CSI/NodeAffinity/MountOptions/Capacity/AccessModes/StorageClass/unrelated metadata.
+	boundPV := makeRealisticPV(1)
+	if _, err := transformPV(boundPV); err != nil {
 		t.Fatal(err)
 	}
-	if pv.ManagedFields != nil || pv.Annotations[corev1.LastAppliedConfigAnnotation] != "" {
-		t.Fatal("PV managedFields or last-applied-configuration was not stripped")
+	if boundPV.ManagedFields != nil || boundPV.Finalizers != nil || boundPV.Annotations["pv.kubernetes.io/provisioned-by"] != "" || boundPV.Annotations[corev1.LastAppliedConfigAnnotation] != "" {
+		t.Fatal("Bound PV unused metadata was not stripped")
 	}
-	if pv.Spec.CSI != nil || pv.Spec.NodeAffinity != nil || pv.Spec.MountOptions != nil || pv.Status.Message != "" {
-		t.Fatal("PV heavy unused fields were not stripped")
+	if boundPV.Spec.CSI != nil || boundPV.Spec.NodeAffinity != nil || boundPV.Spec.MountOptions != nil || boundPV.Spec.Capacity != nil || boundPV.Spec.AccessModes != nil || boundPV.Spec.StorageClassName != "" || boundPV.Status.Message != "" {
+		t.Fatal("Bound PV heavy unused fields were not stripped")
 	}
-	if pv.Spec.ClaimRef == nil || pv.Spec.StorageClassName != "fast-csi" || pv.Status.Phase != corev1.VolumeBound {
-		t.Fatal("PV required fields were lost during transform")
+	if boundPV.Spec.ClaimRef == nil || boundPV.Spec.ClaimRef.Name != "pvc-00001" || boundPV.Status.Phase != corev1.VolumeBound || !trash.IsManaged(boundPV.Labels) {
+		t.Fatal("Bound PV required fields were lost during transform")
 	}
 
-	pvc := makeRealisticPVC(1)
-	pvc.Annotations[trash.AnnotationRestoredFrom] = "tv-1"
-	if _, err := transformPVC(pvc); err != nil {
+	// Static Retain unmanaged PV is stripped to a minimal skeleton.
+	staticPV := makeRealisticPV(2)
+	staticPV.Labels = map[string]string{"app": "legacy"}
+	staticPV.Annotations = map[string]string{"custom": "value"}
+	staticPV.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
+	if _, err := transformPV(staticPV); err != nil {
 		t.Fatal(err)
 	}
-	if pvc.ManagedFields != nil || pvc.Annotations[corev1.LastAppliedConfigAnnotation] != "" || pvc.Annotations["pv.kubernetes.io/bind-completed"] != "" {
-		t.Fatal("PVC unused metadata was not stripped")
-	}
-	if pvc.Annotations[trash.AnnotationRestoredFrom] != "tv-1" || pvc.Spec.VolumeName != "pv-00001" || pvc.Status.Phase != corev1.ClaimBound {
-		t.Fatal("PVC required fields were lost during transform")
+	if staticPV.Labels != nil || staticPV.Annotations != nil || staticPV.Spec.ClaimRef != nil || staticPV.Spec.Capacity != nil {
+		t.Fatal("Static Retain PV was not stripped to minimal skeleton")
 	}
 
-	ns := &corev1.Namespace{
+	// Released managed PV retains sizing/class/modes/ClaimRef needed for TrashedVolume & restore.
+	releasedPV := makeRealisticPV(3)
+	releasedPV.Status.Phase = corev1.VolumeReleased
+	if _, err := transformPV(releasedPV); err != nil {
+		t.Fatal(err)
+	}
+	if releasedPV.Spec.CSI != nil || releasedPV.Spec.NodeAffinity != nil || releasedPV.Annotations["pv.kubernetes.io/provisioned-by"] != "" {
+		t.Fatal("Released PV unused fields were not stripped")
+	}
+	releasedCap := releasedPV.Spec.Capacity[corev1.ResourceStorage]
+	if releasedPV.Spec.ClaimRef == nil || releasedPV.Spec.StorageClassName != "fast-csi" || len(releasedPV.Spec.AccessModes) != 1 || releasedCap.IsZero() {
+		t.Fatal("Released PV required fields were lost during transform")
+	}
+
+	// Skip PVC metadata strips everything except Name/Namespace/UID/RV/DeletionTimestamp and trash=skip.
+	pvcMeta := &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pvc-skip",
+			Namespace: "ns-1",
+			UID:       "pvc-uid-skip",
+			Labels:    map[string]string{trash.LabelTrash: trash.ValueSkip, "unrelated": "drop"},
+			Annotations: map[string]string{
+				corev1.LastAppliedConfigAnnotation: `{"kind":"PersistentVolumeClaim"}`,
+				"foo":                              "bar",
+			},
+			Finalizers: []string{"kubernetes.io/pvc-protection"},
+		},
+	}
+	if _, err := transformSkipPVC(pvcMeta); err != nil {
+		t.Fatal(err)
+	}
+	if pvcMeta.Finalizers != nil || pvcMeta.Annotations != nil || pvcMeta.Labels["unrelated"] != "" {
+		t.Fatal("Skip PVC unused metadata was not stripped")
+	}
+	if pvcMeta.UID != "pvc-uid-skip" || !trash.IsSkipped(pvcMeta.Labels) {
+		t.Fatal("Skip PVC required fields were lost during transform")
+	}
+
+	// Namespace metadata keeps only trash=skip label and retention annotation.
+	nsMeta := &metav1.PartialObjectMetadata{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "ns-1",
 			UID:    "uid-1",
-			Labels: map[string]string{trash.LabelTrash: trash.ValueSkip},
+			Labels: map[string]string{trash.LabelTrash: trash.ValueSkip, "team": "drop"},
 			Annotations: map[string]string{
 				trash.AnnotationRetention:          "72h",
 				corev1.LastAppliedConfigAnnotation: `{"kind":"Namespace"}`,
 				"foo":                              "bar",
 			},
 		},
-		Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive},
 	}
-	if _, err := transformNamespace(ns); err != nil {
+	if _, err := transformNamespace(nsMeta); err != nil {
 		t.Fatal(err)
 	}
-	if ns.Annotations["foo"] != "" || ns.Annotations[corev1.LastAppliedConfigAnnotation] != "" || ns.Status.Phase != "" {
+	if nsMeta.Annotations["foo"] != "" || nsMeta.Annotations[corev1.LastAppliedConfigAnnotation] != "" || nsMeta.Labels["team"] != "" {
 		t.Fatal("Namespace unused fields were not stripped")
 	}
-	if ns.UID != "uid-1" || ns.Labels[trash.LabelTrash] != trash.ValueSkip || ns.Annotations[trash.AnnotationRetention] != "72h" {
+	if nsMeta.UID != "uid-1" || nsMeta.Labels[trash.LabelTrash] != trash.ValueSkip || nsMeta.Annotations[trash.AnnotationRetention] != "72h" {
 		t.Fatal("Namespace required fields were lost during transform")
+	}
+
+	// TrashedVolume transform strips user annotations/labels/finalizers to block memory bloat DoS.
+	tv := makeTrashedVolume(1, false)
+	tv.Labels = map[string]string{"junk": "label"}
+	tv.Annotations = map[string]string{"huge": strings.Repeat("x", 1024)}
+	if _, err := transformTrashedVolume(tv); err != nil {
+		t.Fatal(err)
+	}
+	if tv.Labels != nil || tv.Annotations != nil || tv.Spec.VolumeName != "pv-00001" {
+		t.Fatal("TrashedVolume transform failed to strip metadata or lost spec")
 	}
 }
 
@@ -583,5 +637,175 @@ func TestSecurityFinishRestoreDoesNotDeleteUnownedTrashedVolume(t *testing.T) {
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "ns-victim", Name: tvName}, &voltrashv1alpha1.TrashedVolume{}); err != nil {
 		t.Fatalf("finishRestore must not delete unowned TrashedVolume, err=%v", err)
+	}
+}
+
+func TestSecurityFailClosedWhenTrashedVolumeUIDAnnotationMissing(t *testing.T) {
+	ctx := context.Background()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-demo", UID: "uid-demo"}}
+	tvName := trash.TrashedVolumeName("data", "claim-1")
+	// PV has trashed-volume name but missing trashed-volume-uid annotation.
+	pv := newTrashedPV("pv-missing-uid", "ns-demo", "uid-demo", "data", "claim-1", tvName, "")
+
+	forgedTV := &voltrashv1alpha1.TrashedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: tvName, Namespace: "ns-demo", UID: "forged-uid"},
+		Spec: voltrashv1alpha1.TrashedVolumeSpec{
+			ClaimName:        "data",
+			VolumeName:       "pv-missing-uid",
+			Capacity:         resource.MustParse("10Gi"),
+			StorageClassName: "standard",
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			TrashedAt:        metav1.NewTime(time.Unix(1700000000, 0).UTC()),
+			ExpireAt:         metav1.NewTime(time.Unix(1700604800, 0).UTC()),
+			Restore:          true,
+		},
+	}
+
+	c := newSecurityClient(t, ns, pv, forgedTV)
+	r := &TrashReconciler{
+		Client:   c,
+		Recorder: events.NewFakeRecorder(10),
+		Now:      func() time.Time { return time.Unix(1700000100, 0).UTC() },
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-missing-uid"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "ns-demo", Name: "data"}, &corev1.PersistentVolumeClaim{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("missing trashed-volume-uid must fail closed and refuse restore, err=%v", err)
+	}
+}
+
+func TestSecurityBlocksPreCreatedViewWithRestoreClaimNameOrMismatchedModes(t *testing.T) {
+	ctx := context.Background()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-demo", UID: "uid-demo"}}
+	vm := corev1.PersistentVolumeFilesystem
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "pv-pre",
+			Labels:      map[string]string{trash.LabelManaged: trash.ValueTrue},
+			Annotations: map[string]string{trash.AnnotationOriginalReclaimPolicy: "Delete", trash.AnnotationNamespaceUID: "uid-demo"},
+		},
+		Spec: corev1.PersistentVolumeSpec{
+			Capacity:                      corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+			AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
+			StorageClassName:              "standard",
+			VolumeMode:                    &vm,
+			ClaimRef:                      &corev1.ObjectReference{Namespace: "ns-demo", Name: "data", UID: "claim-pre"},
+		},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
+	}
+
+	tvName := trash.TrashedVolumeName("data", "claim-pre")
+	// Pre-created TV with restore=false but sneaky restoreClaimName hijack.
+	sneakyTV := &voltrashv1alpha1.TrashedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: tvName, Namespace: "ns-demo", UID: "sneaky-uid"},
+		Spec: voltrashv1alpha1.TrashedVolumeSpec{
+			ClaimName:        "data",
+			VolumeName:       "pv-pre",
+			Capacity:         resource.MustParse("1Gi"),
+			StorageClassName: "standard",
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			VolumeMode:       vm,
+			TrashedAt:        metav1.NewTime(time.Unix(1700000000, 0).UTC()),
+			ExpireAt:         metav1.NewTime(time.Unix(1700604800, 0).UTC()),
+			Restore:          false,
+			RestoreClaimName: "hijack-target",
+		},
+	}
+
+	c := newSecurityClient(t, ns, pv, sneakyTV)
+	r := &TrashReconciler{
+		Client:   c,
+		Recorder: events.NewFakeRecorder(10),
+		Now:      func() time.Time { return time.Unix(1700000100, 0).UTC() },
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-pre"}}); err != nil {
+		t.Fatal(err)
+	}
+	gotPV := &corev1.PersistentVolume{}
+	if err := c.Get(ctx, types.NamespacedName{Name: "pv-pre"}, gotPV); err != nil {
+		t.Fatal(err)
+	}
+	if gotPV.Annotations[trash.AnnotationTrashedVolumeUID] != string(trash.AbandonedUID) {
+		t.Fatalf("expected AbandonedUID for sneaky pre-created TV, got %q", gotPV.Annotations[trash.AnnotationTrashedVolumeUID])
+	}
+}
+
+func TestSecurityRelocksAbandonedRestoreWhileStillInReleasedPhase(t *testing.T) {
+	ctx := context.Background()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-victim", UID: "uid-new-tenant"}}
+	tvName := trash.TrashedVolumeName("secret", "claim-old-uid")
+	// PV is still in Released phase, ClaimRef.UID was cleared during restore, then namespace was deleted/recreated.
+	pv := newTrashedPV("pv-rel-empty", "ns-victim", "uid-old-tenant", "secret", "claim-old-uid", tvName, "tv-old-uid")
+	pv.Status.Phase = corev1.VolumeReleased
+	pv.Spec.ClaimRef.UID = ""
+
+	c := newSecurityClient(t, ns, pv)
+	r := &TrashReconciler{
+		Client: c,
+		Now:    func() time.Time { return time.Unix(1700000100, 0).UTC() },
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-rel-empty"}}); err != nil {
+		t.Fatal(err)
+	}
+	gotPV := &corev1.PersistentVolume{}
+	if err := c.Get(ctx, types.NamespacedName{Name: "pv-rel-empty"}, gotPV); err != nil {
+		t.Fatal(err)
+	}
+	if gotPV.Spec.ClaimRef.UID != "claim-old-uid" {
+		t.Fatalf("Released PV with cleared ClaimRef.UID must be re-locked to claim-old-uid, got %q", gotPV.Spec.ClaimRef.UID)
+	}
+}
+
+func TestSecurityDoesNotTreatTerminatingRestoredPVCAsActive(t *testing.T) {
+	ctx := context.Background()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-demo", UID: "uid-demo"}}
+	tvName := trash.TrashedVolumeName("data", "claim-1")
+	pv := newTrashedPV("pv-term", "ns-demo", "uid-demo", "data", "claim-1", tvName, "tv-uid-1")
+	tv := &voltrashv1alpha1.TrashedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: tvName, Namespace: "ns-demo", UID: "tv-uid-1"},
+		Spec: voltrashv1alpha1.TrashedVolumeSpec{
+			ClaimName:        "data",
+			VolumeName:       "pv-term",
+			Capacity:         resource.MustParse("10Gi"),
+			StorageClassName: "standard",
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			TrashedAt:        metav1.NewTime(time.Unix(1700000000, 0).UTC()),
+			ExpireAt:         metav1.NewTime(time.Unix(1700604800, 0).UTC()),
+			Restore:          true,
+		},
+	}
+	nowTime := metav1.NewTime(time.Unix(1700000100, 0).UTC())
+	termPVC := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "data",
+			Namespace:         "ns-demo",
+			UID:               "term-pvc-uid",
+			DeletionTimestamp: &nowTime,
+			Finalizers:        []string{"kubernetes.io/pvc-protection"},
+			Annotations:       map[string]string{trash.AnnotationRestoredFrom: tvName},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-term"},
+	}
+
+	c := newSecurityClient(t, ns, pv, tv, termPVC)
+	r := &TrashReconciler{
+		Client: c,
+		Now:    func() time.Time { return time.Unix(1700000100, 0).UTC() },
+	}
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-term"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter == 0 {
+		t.Fatal("expected RequeueAfter while restored PVC is terminating")
+	}
+	gotPV := &corev1.PersistentVolume{}
+	if err := c.Get(ctx, types.NamespacedName{Name: "pv-term"}, gotPV); err != nil {
+		t.Fatal(err)
+	}
+	if gotPV.Spec.ClaimRef.UID != "claim-1" {
+		t.Fatalf("pv-term ClaimRef.UID should remain untouched while PVC is terminating, got %q", gotPV.Spec.ClaimRef.UID)
 	}
 }

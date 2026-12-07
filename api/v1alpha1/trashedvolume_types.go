@@ -49,14 +49,17 @@ type TrashedVolumeSpec struct {
 
 	// StorageClassName is the storage class of the backing PersistentVolume.
 	// +optional
+	// +kubebuilder:validation:MaxLength=253
 	StorageClassName string `json:"storageClassName,omitempty"`
 
 	// AccessModes lists the access modes of the backing PersistentVolume.
 	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
 	AccessModes []corev1.PersistentVolumeAccessMode `json:"accessModes"`
 
 	// VolumeMode is the volume mode of the backing PersistentVolume.
 	// +optional
+	// +kubebuilder:validation:Enum=Filesystem;Block
 	VolumeMode corev1.PersistentVolumeMode `json:"volumeMode,omitempty"`
 
 	// TrashedAt is when the volume entered the trash.

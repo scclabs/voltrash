@@ -124,6 +124,9 @@ func TestOriginalReclaimPolicy(t *testing.T) {
 	if got := OriginalReclaimPolicy(map[string]string{AnnotationOriginalReclaimPolicy: "Retain"}); got != corev1.PersistentVolumeReclaimRetain {
 		t.Errorf("OriginalReclaimPolicy(Retain) = %q, want Retain", got)
 	}
+	if got := OriginalReclaimPolicy(map[string]string{AnnotationOriginalReclaimPolicy: "InvalidPolicy"}); got != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("OriginalReclaimPolicy(InvalidPolicy) = %q, want Delete", got)
+	}
 }
 
 func TestRestoreTarget(t *testing.T) {

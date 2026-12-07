@@ -3,7 +3,7 @@
 ## TrashedVolume（`voltrash.scclabs.dev/v1alpha1`）
 
 - **作用域**：Namespaced，简称 `vt`，无 `status` 子资源。
-- **命名规则**：`<claimName 截断>-<claimUID 前 8 位>`，总长度不超过 63 字符（合法 DNS-1123 Label）。
+- **命名规则**：`<claimName 截断>-<claimUID 前 8 位>`，总长度不超过 63 字符（合法 DNS-1123 Subdomain）。
 - **列表展示列**：`CLAIM`、`CAPACITY`、`STORAGECLASS`、`EXPIRES`、`RESTORE`、`AGE`。
 
 ```yaml
@@ -35,9 +35,9 @@ spec:
 | `claimName` | string | 不可变 | 原 PVC 名称 |
 | `volumeName` | string | 不可变 | 底层 PV 名称 |
 | `capacity` | Quantity | 不可变 | 底层 PV 容量 |
-| `storageClassName` | string | 不可变 | 底层 PV 的 StorageClass |
-| `accessModes` | []PersistentVolumeAccessMode | 不可变 | 底层 PV 的访问模式 |
-| `volumeMode` | PersistentVolumeMode | 不可变 | `Filesystem` 或 `Block` |
+| `storageClassName` | string | 不可变（≤253） | 底层 PV 的 StorageClass |
+| `accessModes` | []PersistentVolumeAccessMode | 不可变（1..16） | 底层 PV 的访问模式 |
+| `volumeMode` | PersistentVolumeMode | 不可变（`Filesystem`/`Block`） | `Filesystem` 或 `Block` |
 | `trashedAt` | Time | 不可变 | 进入回收站的时间（RFC3339） |
 | `expireAt` | Time | 不可变 | 到期时间（RFC3339） |
 | `restore` | bool | 单向（`false → true`） | 设为 `true` 触发恢复；一经设置不可回退 |
@@ -77,6 +77,15 @@ kubectl annotate ns <namespace> voltrash.scclabs.dev/retention=72h
 | PV Annotation | `voltrash.scclabs.dev/namespace-uid` | 托管时 PVC 所在命名空间的 UID；删后重建（UID 不同）时不创建 `TrashedVolume`，防止越权 |
 | PV Annotation | `voltrash.scclabs.dev/claim-uid` | 被删除 PVC 的 UID；恢复中途 `TrashedVolume` 消失时用于将 PV 退回 `Released` |
 | PVC Annotation | `voltrash.scclabs.dev/restored-from` | 恢复重建出的 PVC 幂等标识 |
+
+## 事件（Events）
+
+控制器通过 `events.k8s.io/v1` 在 `TrashedVolume` 上发出以下 Warning 事件：
+
+| Reason | 触发条件 | 处理建议 |
+| --- | --- | --- |
+| `RestoreConflict` | 恢复目标 PVC 名称已存在其他 PVC（或处于 `Lost` 状态） | 删除冲突 PVC 或设置 `spec.restoreClaimName` 改名恢复 |
+| `RestoreInvalid` | `TrashedVolume` 与 PV 记录的命名空间 UID / 视图 UID / 规格不匹配 | 检查是否为伪造或过期重建的视图对象 |
 
 ## 注意事项与行为边界
 

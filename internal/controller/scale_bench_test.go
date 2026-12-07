@@ -67,6 +67,7 @@ func makeRealisticPV(i int) *corev1.PersistentVolume {
 				"pv.kubernetes.io/provisioned-by":                  "csi.example.com",
 				"kubectl.kubernetes.io/last-applied-configuration": strings.Repeat(`{"apiVersion":"v1","kind":"PersistentVolume"}`, 20),
 			},
+			Finalizers: []string{"kubernetes.io/pv-protection"},
 			ManagedFields: []metav1.ManagedFieldsEntry{
 				{
 					Manager:    "kube-controller-manager",
@@ -194,40 +195,10 @@ func makeTrashedVolume(i int, restoring bool) *voltrashv1alpha1.TrashedVolume {
 	}
 }
 
-func BenchmarkTrashConflictingClaimDelete(b *testing.B) {
-	s := benchScheme(b)
-	for _, n := range []int{100, 10000} {
-		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
-			objs := make([]client.Object, 0, n)
-			for i := range n {
-				objs = append(objs, makeTrashedVolume(i, i == n-1))
-			}
-			c := fake.NewClientBuilder().
-				WithScheme(s).
-				WithIndex(&voltrashv1alpha1.TrashedVolume{}, IndexTrashedVolumeRestoreTarget, IndexTVRestoreTargetFunc).
-				WithObjects(objs...).
-				Build()
-			r := &TrashReconciler{Client: c}
-			deletedPVC := &corev1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      fmt.Sprintf("pvc-%05d", n-1),
-					Namespace: "ns-bench",
-				},
-			}
-			ctx := context.Background()
-			b.ReportAllocs()
-			b.ResetTimer()
-			for range b.N {
-				reqs := r.byConflictingClaimDelete(ctx, deletedPVC)
-				if len(reqs) != 1 {
-					b.Fatalf("expected 1 request, got %d", len(reqs))
-				}
-			}
-		})
-	}
-}
-
-func BenchmarkTrashDeleteStaleRestoredClaims(b *testing.B) {
+// BenchmarkTrashDeleteStaleRestoredClaim compares O(1) direct Get by
+// pv.Spec.ClaimRef.Name (only called on rename) against the previous N-item
+// namespace List.
+func BenchmarkTrashDeleteStaleRestoredClaim(b *testing.B) {
 	s := benchScheme(b)
 	for _, n := range []int{100, 10000} {
 		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
@@ -237,16 +208,16 @@ func BenchmarkTrashDeleteStaleRestoredClaims(b *testing.B) {
 			}
 			c := fake.NewClientBuilder().
 				WithScheme(s).
-				WithIndex(&corev1.PersistentVolumeClaim{}, IndexPVCRestoredFrom, IndexPVCRestoredFromFunc).
 				WithObjects(objs...).
 				Build()
-			r := &TrashReconciler{Client: c}
+			r := &TrashReconciler{Client: c, APIReader: c}
+			pv := makeRealisticPV(0)
 			tv := makeTrashedVolume(0, true)
 			ctx := context.Background()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				if _, err := r.deleteStaleRestoredClaims(ctx, tv, tv.Spec.ClaimName); err != nil {
+				if _, err := r.deleteStaleRestoredClaim(ctx, c, pv, tv, "pvc-00000", "pvc-00000-renamed"); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -280,8 +251,6 @@ func BenchmarkTrashIntakeReleasedPVBatch(b *testing.B) {
 				}
 				c := fake.NewClientBuilder().
 					WithScheme(s).
-					WithIndex(&voltrashv1alpha1.TrashedVolume{}, IndexTrashedVolumeRestoreTarget, IndexTVRestoreTargetFunc).
-					WithIndex(&corev1.PersistentVolumeClaim{}, IndexPVCRestoredFrom, IndexPVCRestoredFromFunc).
 					WithObjects(objs...).
 					Build()
 				r := &TrashReconciler{
@@ -300,6 +269,9 @@ func BenchmarkTrashIntakeReleasedPVBatch(b *testing.B) {
 	}
 }
 
+// BenchmarkCacheTransformRetainedSize measures the retained in-cache JSON size
+// per Bound PV/PVC pair. Because non-skip PVCs are filtered out server-side by
+// skipPVCSelector, only the stripped Bound PV sits in informer memory.
 func BenchmarkCacheTransformRetainedSize(b *testing.B) {
 	for _, n := range []int{100, 10000} {
 		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
@@ -308,43 +280,35 @@ func BenchmarkCacheTransformRetainedSize(b *testing.B) {
 			for range b.N {
 				var totalBytes int64
 				keptPVs := make([]*corev1.PersistentVolume, 0, n)
-				keptPVCs := make([]*corev1.PersistentVolumeClaim, 0, n)
 				for i := range n {
 					pvObj, err := transformPV(makeRealisticPV(i))
 					if err != nil {
 						b.Fatal(err)
 					}
-					pvcObj, err := transformPVC(makeRealisticPVC(i))
-					if err != nil {
-						b.Fatal(err)
-					}
 					pv := pvObj.(*corev1.PersistentVolume)
-					pvc := pvcObj.(*corev1.PersistentVolumeClaim)
 					keptPVs = append(keptPVs, pv)
-					keptPVCs = append(keptPVCs, pvc)
 					if i == 0 {
 						rawPV, _ := json.Marshal(pv)
-						rawPVC, _ := json.Marshal(pvc)
-						totalBytes = int64(len(rawPV)+len(rawPVC)) * int64(n)
+						totalBytes = int64(len(rawPV)) * int64(n)
 					}
 				}
 				lastJSONBytes = totalBytes
 				runtime.KeepAlive(keptPVs)
-				runtime.KeepAlive(keptPVCs)
 			}
 			b.ReportMetric(float64(lastJSONBytes)/float64(n), "json-B/pair")
 		})
 	}
 }
 
+// BenchmarkInformerIndexLookup measures O(1) PV-by-claim lookup vs full scan
+// when a trash=skip PVC changes in a cluster with N PVs.
 func BenchmarkInformerIndexLookup(b *testing.B) {
 	for _, n := range []int{100, 10000} {
-		b.Run(fmt.Sprintf("NamespaceScan_N=%d", n), func(b *testing.B) {
-			idx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{
-				toolscache.NamespaceIndex: toolscache.MetaNamespaceIndexFunc,
-			})
+		b.Run(fmt.Sprintf("PVScan_N=%d", n), func(b *testing.B) {
+			idx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{})
 			for i := range n {
-				if err := idx.Add(makeTrashedVolume(i, i == n-1)); err != nil {
+				pvObj, _ := transformPV(makeRealisticPV(i))
+				if err := idx.Add(pvObj); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -352,14 +316,11 @@ func BenchmarkInformerIndexLookup(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				items, err := idx.ByIndex(toolscache.NamespaceIndex, "ns-bench")
-				if err != nil {
-					b.Fatal(err)
-				}
+				items := idx.List()
 				var found int
 				for _, raw := range items {
-					tv := raw.(*voltrashv1alpha1.TrashedVolume)
-					if tv.Spec.Restore && trash.RestoreTarget(tv.Spec.ClaimName, tv.Spec.RestoreClaimName) == target {
+					pv := raw.(*corev1.PersistentVolume)
+					if pv.Spec.ClaimRef != nil && pv.Spec.ClaimRef.Namespace == "ns-bench" && pv.Spec.ClaimRef.Name == target {
 						found++
 					}
 				}
@@ -370,21 +331,17 @@ func BenchmarkInformerIndexLookup(b *testing.B) {
 		})
 		b.Run(fmt.Sprintf("FieldIndexO1_N=%d", n), func(b *testing.B) {
 			idx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{
-				IndexTrashedVolumeRestoreTarget: func(obj any) ([]string, error) {
+				IndexPVByClaim: func(obj any) ([]string, error) {
 					o, ok := obj.(client.Object)
 					if !ok {
 						return nil, nil
 					}
-					vals := IndexTVRestoreTargetFunc(o)
-					out := make([]string, len(vals))
-					for i, v := range vals {
-						out[i] = o.GetNamespace() + "/" + v
-					}
-					return out, nil
+					return IndexPVByClaimFunc(o), nil
 				},
 			})
 			for i := range n {
-				if err := idx.Add(makeTrashedVolume(i, i == n-1)); err != nil {
+				pvObj, _ := transformPV(makeRealisticPV(i))
+				if err := idx.Add(pvObj); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -392,7 +349,7 @@ func BenchmarkInformerIndexLookup(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				items, err := idx.ByIndex(IndexTrashedVolumeRestoreTarget, key)
+				items, err := idx.ByIndex(IndexPVByClaim, key)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -404,21 +361,16 @@ func BenchmarkInformerIndexLookup(b *testing.B) {
 	}
 }
 
+// BenchmarkPredicateFilterBoundStorm measures startup and steady-state
+// predicate filtering for N already-protected Bound PVs (zero enqueued).
 func BenchmarkPredicateFilterBoundStorm(b *testing.B) {
-	for _, n := range []int{100, 10000} {
+	for _, n := range []int{100, 10000, 100000} {
 		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
-			oldPVCs := make([]*corev1.PersistentVolumeClaim, n)
-			newPVCs := make([]*corev1.PersistentVolumeClaim, n)
 			oldPVs := make([]*corev1.PersistentVolume, n)
 			newPVs := make([]*corev1.PersistentVolume, n)
 			for i := range n {
-				oldPVCs[i] = makeRealisticPVC(i)
-				np := oldPVCs[i].DeepCopy()
-				np.ResourceVersion = "2"
-				np.Annotations["volume.kubernetes.io/selected-node"] = "node-1"
-				newPVCs[i] = np
-
-				oldPVs[i] = makeRealisticPV(i)
+				pvObj, _ := transformPV(makeRealisticPV(i))
+				oldPVs[i] = pvObj.(*corev1.PersistentVolume)
 				npv := oldPVs[i].DeepCopy()
 				npv.ResourceVersion = "2"
 				newPVs[i] = npv
@@ -428,11 +380,11 @@ func BenchmarkPredicateFilterBoundStorm(b *testing.B) {
 			for range b.N {
 				var passed int
 				for i := range n {
-					ePVC := event.UpdateEvent{ObjectOld: oldPVCs[i], ObjectNew: newPVCs[i]}
-					if ePVC.ObjectOld.GetResourceVersion() != ePVC.ObjectNew.GetResourceVersion() &&
-						pvcChangedRelevant(ePVC.ObjectOld.(*corev1.PersistentVolumeClaim), ePVC.ObjectNew.(*corev1.PersistentVolumeClaim)) {
+					// Startup check (CreateEvent): already-protected Bound PV enqueues nothing.
+					if pvNeedsProtect(oldPVs[i]) {
 						passed++
 					}
+					// Steady-state unrelated PV update check: both controllers drop it.
 					ePV := event.UpdateEvent{ObjectOld: oldPVs[i], ObjectNew: newPVs[i]}
 					if ePV.ObjectOld.GetResourceVersion() != ePV.ObjectNew.GetResourceVersion() &&
 						isRelevantTrashPV(ePV.ObjectNew) {
@@ -445,4 +397,66 @@ func BenchmarkPredicateFilterBoundStorm(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkPatchPVPayloadComparison compares controller-side PV patch payload
+// construction: previous DeepCopy + MergeFromWithOptimisticLock vs raw minimal
+// pvMergePatch.
+func BenchmarkPatchPVPayloadComparison(b *testing.B) {
+	pvObj, err := transformPV(makeRealisticPV(1))
+	if err != nil {
+		b.Fatal(err)
+	}
+	basePV := pvObj.(*corev1.PersistentVolume)
+	basePV.ResourceVersion = "12345"
+
+	b.Run("MergeFromDeepCopy", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			cur := basePV.DeepCopy()
+			orig := cur.DeepCopy()
+			cur.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
+			if cur.Labels == nil {
+				cur.Labels = map[string]string{}
+			}
+			if cur.Annotations == nil {
+				cur.Annotations = map[string]string{}
+			}
+			cur.Labels[trash.LabelManaged] = trash.ValueTrue
+			cur.Annotations[trash.AnnotationOriginalReclaimPolicy] = string(corev1.PersistentVolumeReclaimDelete)
+			cur.Annotations[trash.AnnotationNamespaceUID] = "ns-uid-1"
+			p := client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})
+			data, err := p.Data(cur)
+			if err != nil || len(data) == 0 {
+				b.Fatalf("unexpected patch data error: %v", err)
+			}
+		}
+	})
+
+	b.Run("RawMergePatch", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			patch := pvMergePatch{
+				Metadata: pvMergeMetadata{
+					ResourceVersion: basePV.ResourceVersion,
+					Labels: map[string]*string{
+						trash.LabelManaged: new(trash.ValueTrue),
+					},
+					Annotations: map[string]*string{
+						trash.AnnotationOriginalReclaimPolicy: new(string(corev1.PersistentVolumeReclaimDelete)),
+						trash.AnnotationNamespaceUID:          new("ns-uid-1"),
+					},
+				},
+				Spec: &pvMergeSpec{
+					PersistentVolumeReclaimPolicy: new(corev1.PersistentVolumeReclaimRetain),
+				},
+			}
+			data, err := json.Marshal(&patch)
+			if err != nil || len(data) == 0 {
+				b.Fatalf("unexpected patch data error: %v", err)
+			}
+		}
+	})
 }
