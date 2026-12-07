@@ -3,9 +3,15 @@ voltrash {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace
 It protects dynamically provisioned PersistentVolumes by switching them to
 Retain while Bound, creates TrashedVolume (vt) records when claims are deleted,
 supports self-service restoration, retention extension (max {{ .Values.maxRetention }}),
-immediate purge (allowPurge={{ .Values.allowPurge }}), and automatic expiry.
-Retention comes from the Namespace annotation voltrash.scclabs.dev/retention
-(e.g. "72h", "7d"), falling back to the default {{ .Values.defaultRetention }}.
+immediate purge (allowPurge={{ .Values.allowPurge }}), and automatic expiry
+(pauseExpiry={{ .Values.pauseExpiry }}).
+Retention resolves in order: Namespace annotation voltrash.scclabs.dev/retention
+> StorageClass annotation voltrash.scclabs.dev/retention > default {{ .Values.defaultRetention }}.
+{{- if .Values.pauseExpiry }}
+
+WARNING: Automatic expiration reclamation is PAUSED (pauseExpiry=true). Expired
+volumes will remain retained until pauseExpiry is set back to false.
+{{- end }}
 
 Check the operator:
 

@@ -11,36 +11,70 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
-	// DefaultRetention is kept when neither the Namespace annotation nor the
-	// operator flag specifies a positive retention duration.
+	// DefaultRetention is kept when neither the Namespace/StorageClass
+	// annotation nor the operator flag specifies a positive retention duration.
 	DefaultRetention = 7 * 24 * time.Hour
 
 	// DefaultMaxRetention is the default upper bound on total retention from
-	// trashedAt when tenants extend expiration via TrashedVolume.spec.extendUntil.
+	// trashedAt when tenants extend expiration via TrashedVolume.spec.extendUntil
+	// or override retention via Namespace/StorageClass annotations.
 	DefaultMaxRetention = 30 * 24 * time.Hour
+
+	// DefaultExpiringSoonThreshold is the default lead time before expiry
+	// during which trashed volumes emit ExpiringSoon warnings and metrics.
+	DefaultExpiringSoonThreshold = 24 * time.Hour
 
 	// LabelManaged marks a PersistentVolume whose reclaim policy voltrash
 	// changed from Delete to Retain.
 	LabelManaged = "voltrash.scclabs.dev/managed"
 
 	// LabelTrash marks a PersistentVolume in the trash ("true") or opts a
-	// PVC/Namespace out of the trash ("skip").
+	// PVC, Namespace, or StorageClass out of the trash ("skip").
 	LabelTrash = "voltrash.scclabs.dev/trash"
 
-	// ValueTrue is the enabled label value.
+	// LabelStorageClass records the backing PV's StorageClass on controller-created
+	// TrashedVolume objects for label-selector queries.
+	LabelStorageClass = "voltrash.scclabs.dev/storageclass"
+	// LabelClaim records the original PVC name on controller-created
+	// TrashedVolume objects for label-selector queries.
+	LabelClaim = "voltrash.scclabs.dev/claim"
+	// LabelVolume records the backing PV name on controller-created
+	// TrashedVolume objects for label-selector queries.
+	LabelVolume = "voltrash.scclabs.dev/volume"
+
+	// ValueTrue is the enabled label/annotation value.
 	ValueTrue = "true"
-	// ValueSkip opts a PVC or Namespace out of trash management.
+	// ValueFalse is the disabled annotation value.
+	ValueFalse = "false"
+	// ValueSkip opts a PVC, Namespace, or StorageClass out of trash management.
 	ValueSkip = "skip"
 
+	// QuotaPolicySkip reclaims a newly Released PV immediately when its
+	// namespace's trash quota would be exceeded, preserving existing trashed volumes.
+	QuotaPolicySkip = "skip"
+	// QuotaPolicyEvictOldest evicts the earliest-expiring non-restoring trashed
+	// volumes in a namespace until room is available for a newly Released PV.
+	QuotaPolicyEvictOldest = "evict-oldest"
+
 	// AnnotationRetention overrides the default trash retention on a Namespace
-	// (e.g. "72h", "7d", "1d12h").
+	// or StorageClass (e.g. "72h", "7d", "1d12h").
 	AnnotationRetention = "voltrash.scclabs.dev/retention"
+	// AnnotationAllowPurge optionally disables immediate purge for a Namespace
+	// ("false") when the operator's global --allow-purge flag is enabled.
+	AnnotationAllowPurge = "voltrash.scclabs.dev/allow-purge"
+	// AnnotationMaxTrashedVolumes optionally caps the number of trashed volumes
+	// in a Namespace (further capped by the global flag if set).
+	AnnotationMaxTrashedVolumes = "voltrash.scclabs.dev/max-trashed-volumes"
+	// AnnotationMaxTrashedBytes optionally caps the total trashed storage bytes
+	// in a Namespace (further capped by the global flag if set).
+	AnnotationMaxTrashedBytes = "voltrash.scclabs.dev/max-trashed-bytes"
 
 	// AnnotationOriginalReclaimPolicy records a managed PV's reclaim policy
 	// before voltrash changed it to Retain.
@@ -85,7 +119,7 @@ func IsTrashed(labels map[string]string) bool {
 	return labels[LabelTrash] == ValueTrue
 }
 
-// IsSkipped reports whether the labels opt a PVC or Namespace out of the trash.
+// IsSkipped reports whether the labels opt a PVC, Namespace, or StorageClass out of the trash.
 func IsSkipped(labels map[string]string) bool {
 	return labels[LabelTrash] == ValueSkip
 }
@@ -268,4 +302,130 @@ func Retention(ctx context.Context, c client.Reader, ns string, defaultRetention
 		return defaultRetention, client.IgnoreNotFound(err)
 	}
 	return RetentionFromAnnotations(nsObj.Annotations, defaultRetention), nil
+}
+
+var reservedMetadataPrefixes = [...]string{
+	"voltrash.scclabs.dev/",
+	"kubernetes.io/",
+	"k8s.io/",
+	"pv.kubernetes.io/",
+	"volume.kubernetes.io/",
+	"volume.beta.kubernetes.io/",
+}
+
+// IsReservedMetadataKey reports whether key is empty or uses a reserved
+// Kubernetes or voltrash prefix forbidden on tenant-supplied restore metadata.
+func IsReservedMetadataKey(key string) bool {
+	if key == "" {
+		return true
+	}
+	for _, prefix := range reservedMetadataPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseRetentionAnnotation parses voltrash.scclabs.dev/retention from
+// annotations. When the annotation is absent or empty, present is false.
+func ParseRetentionAnnotation(annotations map[string]string) (time.Duration, bool, string, error) {
+	raw := annotations[AnnotationRetention]
+	if raw == "" {
+		return 0, false, "", nil
+	}
+	d, err := ParseDuration(raw)
+	if err != nil {
+		return 0, true, raw, err
+	}
+	return d, true, raw, nil
+}
+
+// ParseAllowPurgeAnnotation parses voltrash.scclabs.dev/allow-purge from
+// annotations. When absent, it returns (true, false, "", nil). Valid values
+// are exact "true" and "false"; any other present value fails closed
+// (allowed=false) and returns an error.
+func ParseAllowPurgeAnnotation(annotations map[string]string) (allowed, present bool, raw string, err error) {
+	raw, present = annotations[AnnotationAllowPurge]
+	if !present {
+		return true, false, "", nil
+	}
+	switch raw {
+	case ValueTrue:
+		return true, true, raw, nil
+	case ValueFalse:
+		return false, true, raw, nil
+	default:
+		return false, true, raw, fmt.Errorf("invalid %s value %q: must be %q or %q", AnnotationAllowPurge, raw, ValueTrue, ValueFalse)
+	}
+}
+
+// ParseMaxTrashedVolumes parses a non-negative integer volume count quota.
+// Zero disables the volume count limit.
+func ParseMaxTrashedVolumes(raw string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty volume quota")
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid volume quota %q: %w", raw, err)
+	}
+	if v < 0 {
+		return 0, fmt.Errorf("volume quota %q must be non-negative", raw)
+	}
+	return v, nil
+}
+
+// ParseMaxTrashedBytes parses a non-negative Kubernetes resource.Quantity byte
+// quota (e.g. "0", "500Gi", "1Ti"). Zero disables the byte limit.
+func ParseMaxTrashedBytes(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty byte quota")
+	}
+	qty, err := resource.ParseQuantity(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid byte quota %q: %w", raw, err)
+	}
+	if qty.Sign() < 0 {
+		return 0, fmt.Errorf("byte quota %q must be non-negative", raw)
+	}
+	val, ok := qty.AsInt64()
+	if !ok {
+		return 0, fmt.Errorf("byte quota %q must be an integer byte quantity", raw)
+	}
+	return val, nil
+}
+
+// ParseQuotaExceededPolicy validates a --quota-exceeded-policy value.
+func ParseQuotaExceededPolicy(raw string) (string, error) {
+	switch strings.TrimSpace(raw) {
+	case QuotaPolicySkip:
+		return QuotaPolicySkip, nil
+	case QuotaPolicyEvictOldest:
+		return QuotaPolicyEvictOldest, nil
+	default:
+		return "", fmt.Errorf("invalid quota exceeded policy %q: must be %q or %q", raw, QuotaPolicySkip, QuotaPolicyEvictOldest)
+	}
+}
+
+// ParseCSVSet splits a comma-separated list into a trimmed set of non-empty
+// strings. Returns nil when no non-empty items exist.
+func ParseCSVSet(raw string) map[string]struct{} {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out map[string]struct{}
+	for part := range strings.SplitSeq(raw, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]struct{})
+		}
+		out[item] = struct{}{}
+	}
+	return out
 }

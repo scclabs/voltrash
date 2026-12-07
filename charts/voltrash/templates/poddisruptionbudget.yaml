@@ -1,0 +1,20 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "voltrash.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voltrash.labels" . | nindent 4 }}
+spec:
+  {{- $maxUnavailable := .Values.podDisruptionBudget.maxUnavailable }}
+  {{- $minAvailable := .Values.podDisruptionBudget.minAvailable }}
+  {{- if and (not (kindIs "invalid" $maxUnavailable)) (ne (toString $maxUnavailable) "") }}
+  maxUnavailable: {{ if kindIs "string" $maxUnavailable }}{{ $maxUnavailable | quote }}{{ else }}{{ $maxUnavailable | int64 }}{{ end }}
+  {{- else if and (not (kindIs "invalid" $minAvailable)) (ne (toString $minAvailable) "") }}
+  minAvailable: {{ if kindIs "string" $minAvailable }}{{ $minAvailable | quote }}{{ else }}{{ $minAvailable | int64 }}{{ end }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "voltrash.selectorLabels" . | nindent 6 }}
+{{- end }}

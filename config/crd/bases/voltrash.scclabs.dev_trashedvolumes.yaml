@@ -121,12 +121,44 @@ spec:
                   namespace when set to true. Once set to true, it cannot be reverted.
                   Mutually exclusive with Purge.
                 type: boolean
+              restoreAnnotations:
+                additionalProperties:
+                  type: string
+                description: |-
+                  RestoreAnnotations optionally specifies additional annotations to apply to
+                  the recreated PersistentVolumeClaim on restoration. Reserved Kubernetes and
+                  voltrash key prefixes are forbidden.
+                maxProperties: 32
+                type: object
+                x-kubernetes-validations:
+                - message: restoreAnnotations must not use reserved key prefixes,
+                    keys must be 1-317 chars, and values at most 1024 chars
+                  rule: self.all(k, size(k) >= 1 && size(k) <= 317 && size(self[k])
+                    <= 1024 && !k.startsWith('voltrash.scclabs.dev/') && !k.startsWith('kubernetes.io/')
+                    && !k.startsWith('k8s.io/') && !k.startsWith('pv.kubernetes.io/')
+                    && !k.startsWith('volume.kubernetes.io/') && !k.startsWith('volume.beta.kubernetes.io/'))
               restoreClaimName:
                 description: RestoreClaimName optionally overrides ClaimName when
                   restoring the volume.
                 maxLength: 253
                 pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
                 type: string
+              restoreLabels:
+                additionalProperties:
+                  type: string
+                description: |-
+                  RestoreLabels optionally specifies additional labels to apply to the
+                  recreated PersistentVolumeClaim on restoration. Reserved Kubernetes and
+                  voltrash key prefixes are forbidden.
+                maxProperties: 32
+                type: object
+                x-kubernetes-validations:
+                - message: restoreLabels must not use reserved key prefixes, keys
+                    must be 1-317 chars, and values at most 63 chars
+                  rule: self.all(k, size(k) >= 1 && size(k) <= 317 && size(self[k])
+                    <= 63 && !k.startsWith('voltrash.scclabs.dev/') && !k.startsWith('kubernetes.io/')
+                    && !k.startsWith('k8s.io/') && !k.startsWith('pv.kubernetes.io/')
+                    && !k.startsWith('volume.kubernetes.io/') && !k.startsWith('volume.beta.kubernetes.io/'))
               storageClassName:
                 description: StorageClassName is the storage class of the backing
                   PersistentVolume.

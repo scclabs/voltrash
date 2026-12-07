@@ -85,6 +85,22 @@ type TrashedVolumeSpec struct {
 	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$`
 	RestoreClaimName string `json:"restoreClaimName,omitempty"`
 
+	// RestoreLabels optionally specifies additional labels to apply to the
+	// recreated PersistentVolumeClaim on restoration. Reserved Kubernetes and
+	// voltrash key prefixes are forbidden.
+	// +optional
+	// +kubebuilder:validation:MaxProperties=32
+	// +kubebuilder:validation:XValidation:rule="self.all(k, size(k) >= 1 && size(k) <= 317 && size(self[k]) <= 63 && !k.startsWith('voltrash.scclabs.dev/') && !k.startsWith('kubernetes.io/') && !k.startsWith('k8s.io/') && !k.startsWith('pv.kubernetes.io/') && !k.startsWith('volume.kubernetes.io/') && !k.startsWith('volume.beta.kubernetes.io/'))",message="restoreLabels must not use reserved key prefixes, keys must be 1-317 chars, and values at most 63 chars"
+	RestoreLabels map[string]string `json:"restoreLabels,omitempty"`
+
+	// RestoreAnnotations optionally specifies additional annotations to apply to
+	// the recreated PersistentVolumeClaim on restoration. Reserved Kubernetes and
+	// voltrash key prefixes are forbidden.
+	// +optional
+	// +kubebuilder:validation:MaxProperties=32
+	// +kubebuilder:validation:XValidation:rule="self.all(k, size(k) >= 1 && size(k) <= 317 && size(self[k]) <= 1024 && !k.startsWith('voltrash.scclabs.dev/') && !k.startsWith('kubernetes.io/') && !k.startsWith('k8s.io/') && !k.startsWith('pv.kubernetes.io/') && !k.startsWith('volume.kubernetes.io/') && !k.startsWith('volume.beta.kubernetes.io/'))",message="restoreAnnotations must not use reserved key prefixes, keys must be 1-317 chars, and values at most 1024 chars"
+	RestoreAnnotations map[string]string `json:"restoreAnnotations,omitempty"`
+
 	// Purge triggers immediate reclamation of the backing PersistentVolume before
 	// ExpireAt when set to true, provided the operator allows purge. Once set to
 	// true, it cannot be reverted, and it is mutually exclusive with Restore.
@@ -119,6 +135,10 @@ const (
 	ConditionTypeReady = "Ready"
 	// ConditionTypeRetentionExtended reports the status of a spec.extendUntil request.
 	ConditionTypeRetentionExtended = "RetentionExtended"
+	// ConditionTypeExpiringSoon indicates the trashed volume is within the configured expiring-soon window.
+	ConditionTypeExpiringSoon = "ExpiringSoon"
+	// ConditionTypeExpiryPaused indicates automatic expiration reclamation is currently paused by operator configuration.
+	ConditionTypeExpiryPaused = "ExpiryPaused"
 )
 
 // TrashedVolumeStatus reports the observed state of a TrashedVolume.

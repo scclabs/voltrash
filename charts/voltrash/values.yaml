@@ -18,15 +18,44 @@ leaderElection: false
 extraArgs: []
 
 # Default retention duration for trashed volumes (e.g. 168h, 7d, 1d12h).
-# Can be overridden per Namespace via annotation voltrash.scclabs.dev/retention.
+# Can be overridden per Namespace or StorageClass via annotation voltrash.scclabs.dev/retention.
 defaultRetention: 168h
 
-# Maximum total retention duration from trashedAt allowed via
-# TrashedVolume.spec.extendUntil (e.g. 720h, 30d; set to 0 to disable the limit).
+# Maximum total retention duration from trashedAt allowed via Namespace/StorageClass
+# retention overrides and TrashedVolume.spec.extendUntil (e.g. 720h, 30d; set to 0 to disable).
 maxRetention: 720h
 
 # Allow immediate reclamation when TrashedVolume.spec.purge is set to true.
+# Can be tightened per Namespace via annotation voltrash.scclabs.dev/allow-purge="false".
 allowPurge: true
+
+# Pause automatic expiration reclamation (protection, intake, restore, extend, and
+# explicit purge continue operating).
+pauseExpiry: false
+
+# Threshold before expiration at which ExpiringSoon conditions, events, and metrics
+# are emitted (e.g. 24h, 1d; set to "0" to disable).
+expiringSoonThreshold: 24h
+
+# Protection scope filtering for Bound PersistentVolumes.
+protection:
+  # Protect only PVs using these StorageClasses; empty protects all StorageClasses.
+  includeStorageClasses: []
+  # Exclude PVs using these StorageClasses (takes precedence over includeStorageClasses).
+  excludeStorageClasses: []
+  # Exclude PVs whose claim belongs to one of these Namespaces.
+  excludeNamespaces: []
+  # Kubernetes label selector for Namespaces to protect (e.g. "voltrash.scclabs.dev/enabled=true").
+  namespaceSelector: ""
+
+# Per-namespace trash quota guardrails evaluated at trash intake.
+quota:
+  # Maximum number of trashed volumes per Namespace (0 = unlimited).
+  maxTrashedVolumesPerNamespace: 0
+  # Maximum total capacity of trashed volumes per Namespace (e.g. "500Gi"; "0" = unlimited).
+  maxTrashedBytesPerNamespace: "0"
+  # Action when a Namespace exceeds its trash quota: "skip" or "evict-oldest".
+  exceededPolicy: skip
 
 metrics:
   # Expose the Prometheus metrics endpoint and Service.
@@ -45,6 +74,13 @@ metrics:
     bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
     tlsConfig:
       insecureSkipVerify: true
+  prometheusRule:
+    # Create a Prometheus Operator PrometheusRule (requires monitoring.coreos.com/v1 CRD).
+    enabled: false
+    additionalLabels: {}
+    overdueFor: 30m
+    orphanFor: 1h
+    pausedFor: 2h
 
 rbac:
   # Install aggregated ClusterRoles that automatically aggregate into the
@@ -59,8 +95,23 @@ resources:
     memory: 128Mi
 
 imagePullSecrets: []
+priorityClassName: ""
 nodeSelector: {}
 tolerations: []
 affinity: {}
+topologySpreadConstraints: []
 podAnnotations: {}
 podLabels: {}
+
+podDisruptionBudget:
+  enabled: false
+  # Set either minAvailable or maxUnavailable (if maxUnavailable is set, it takes precedence).
+  minAvailable: 1
+  maxUnavailable: null
+
+networkPolicy:
+  # Create a NetworkPolicy restricting Ingress to the metrics port.
+  enabled: false
+  # Custom NetworkPolicyPeer entries for metrics ingress; defaults to
+  # namespaceSelector: {matchLabels: {metrics: enabled}} when empty.
+  metricsIngressFrom: []

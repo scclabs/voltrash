@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Test and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run unit and envtest integration tests
+        run: make test
+
+      - name: Build manager and CLI binaries
+        run: |
+          make build
+          make build-cli
+          go build ./...
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run golangci-lint
+        run: make lint
+
+  helm:
+    name: Helm lint and template
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+
+      - name: Lint Helm chart
+        run: make helm-lint
+
+      - name: Render Helm chart with default values
+        run: make helm-template >/dev/null
+
+      - name: Render Helm chart with production options enabled
+        run: |
+          helm template voltrash charts/voltrash --namespace voltrash-system \
+            --set leaderElection=true \
+            --set replicas=2 \
+            --set pauseExpiry=true \
+            --set expiringSoonThreshold=12h \
+            --set 'protection.includeStorageClasses={fast,standard}' \
+            --set 'protection.excludeStorageClasses={ephemeral}' \
+            --set 'protection.excludeNamespaces={kube-system,kube-public}' \
+            --set 'protection.namespaceSelector=voltrash.scclabs.dev/enabled=true' \
+            --set quota.maxTrashedVolumesPerNamespace=50 \
+            --set quota.maxTrashedBytesPerNamespace=500Gi \
+            --set quota.exceededPolicy=evict-oldest \
+            --set priorityClassName=system-cluster-critical \
+            --set podDisruptionBudget.enabled=true \
+            --set networkPolicy.enabled=true \
+            --set metrics.serviceMonitor.enabled=true \
+            --set metrics.prometheusRule.enabled=true >/dev/null
+          helm template voltrash charts/voltrash --namespace voltrash-system \
+            --set metrics.enabled=false \
+            --set networkPolicy.enabled=true >/dev/null
+          helm template voltrash charts/voltrash --namespace voltrash-system \
+            --set metrics.secure=false \
+            --set networkPolicy.enabled=true \
+            --set metrics.serviceMonitor.enabled=true >/dev/null

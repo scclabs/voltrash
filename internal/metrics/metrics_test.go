@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -154,6 +155,9 @@ func TestCollectorExportsAccurateGaugesAndOrphans(t *testing.T) {
 	reg.MustRegister(col)
 
 	const want = `
+# HELP voltrash_expiry_paused Whether automatic expiration reclamation is paused (1 for paused, 0 for active).
+# TYPE voltrash_expiry_paused gauge
+voltrash_expiry_paused 0
 # HELP voltrash_managed_volumes Current number of PersistentVolumes managed by voltrash.
 # TYPE voltrash_managed_volumes gauge
 voltrash_managed_volumes{storageclass="fast"} 3
@@ -240,23 +244,132 @@ func TestCollectorSuppressesGaugesOnStandbyReplica(t *testing.T) {
 		t.Fatalf("expected 0 gauge metrics on standby replica, got %d", count)
 	}
 
-	// Becoming leader immediately exposes gauges.
+	// Becoming leader immediately exposes gauges (expiry_paused + managed_volumes).
 	close(standby)
 	count, err = testutil.GatherAndCount(reg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count != 1 {
-		t.Fatalf("expected 1 gauge metric after election, got %d", count)
+	if count != 2 {
+		t.Fatalf("expected 2 gauge metrics after election, got %d", count)
+	}
+}
+
+func TestCollectorExportsOverdueExpiringSoonAndPausedGauges(t *testing.T) {
+	baseNow := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	col := NewCollector(
+		nil,
+		WithExpiryPaused(true),
+		WithExpiringSoonThreshold(24*time.Hour),
+		WithNow(func() time.Time { return baseNow }),
+	)
+	col.ObserveNamespace(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", UID: "uid-ns-a"}})
+
+	mkTrashed := func(name, sc string, expireAt string) *corev1.PersistentVolume {
+		ann := map[string]string{
+			trash.AnnotationNamespaceUID: "uid-ns-a",
+		}
+		if expireAt != "" {
+			ann[trash.AnnotationExpireAt] = expireAt
+		}
+		return &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name,
+				Labels: map[string]string{
+					trash.LabelManaged: trash.ValueTrue,
+					trash.LabelTrash:   trash.ValueTrue,
+				},
+				Annotations: ann,
+			},
+			Spec: corev1.PersistentVolumeSpec{
+				StorageClassName: sc,
+				Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+				ClaimRef:         &corev1.ObjectReference{Namespace: "ns-a", Name: name},
+			},
+		}
+	}
+
+	// Strictly overdue (expire < now).
+	col.ObservePV(mkTrashed("pv-overdue-1", "fast", baseNow.Add(-time.Hour).Format(time.RFC3339)))
+	// Exactly at expiry boundary (expire == now -> overdue).
+	col.ObservePV(mkTrashed("pv-overdue-eq", "fast", baseNow.Format(time.RFC3339)))
+	// Expiring soon (now < expire <= now+24h).
+	col.ObservePV(mkTrashed("pv-soon-1", "fast", baseNow.Add(2*time.Hour).Format(time.RFC3339)))
+	// Exactly at threshold boundary (expire == now+24h -> expiring soon).
+	col.ObservePV(mkTrashed("pv-soon-eq", "standard", baseNow.Add(24*time.Hour).Format(time.RFC3339)))
+	// Far future (expire > now+24h -> neither overdue nor expiring soon).
+	col.ObservePV(mkTrashed("pv-future", "standard", baseNow.Add(48*time.Hour).Format(time.RFC3339)))
+	// Missing/malformed expireAt -> neither overdue nor expiring soon.
+	col.ObservePV(mkTrashed("pv-missing-exp", "standard", ""))
+	col.ObservePV(mkTrashed("pv-bad-exp", "standard", "not-a-time"))
+
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(col)
+
+	const want = `
+# HELP voltrash_expiring_soon_volumes Current number of trashed PersistentVolumes expiring within the configured expiring-soon threshold.
+# TYPE voltrash_expiring_soon_volumes gauge
+voltrash_expiring_soon_volumes{storageclass="fast"} 1
+voltrash_expiring_soon_volumes{storageclass="standard"} 1
+# HELP voltrash_expiry_paused Whether automatic expiration reclamation is paused (1 for paused, 0 for active).
+# TYPE voltrash_expiry_paused gauge
+voltrash_expiry_paused 1
+# HELP voltrash_overdue_trashed_volumes Current number of trashed PersistentVolumes whose expiration time has passed.
+# TYPE voltrash_overdue_trashed_volumes gauge
+voltrash_overdue_trashed_volumes{storageclass="fast"} 2
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(want),
+		"voltrash_expiry_paused",
+		"voltrash_overdue_trashed_volumes",
+		"voltrash_expiring_soon_volumes",
+	); err != nil {
+		t.Fatalf("metrics mismatch:\n%v", err)
+	}
+
+	// Disabling expiring-soon threshold (0) omits voltrash_expiring_soon_volumes
+	// while still reporting overdue and expiry_paused.
+	colDisabled := NewCollector(
+		nil,
+		WithExpiryPaused(false),
+		WithExpiringSoonThreshold(0),
+		WithNow(func() time.Time { return baseNow }),
+	)
+	colDisabled.ObservePV(mkTrashed("pv-overdue-1", "fast", baseNow.Add(-time.Hour).Format(time.RFC3339)))
+	colDisabled.ObservePV(mkTrashed("pv-soon-1", "fast", baseNow.Add(time.Hour).Format(time.RFC3339)))
+
+	regDisabled := prometheus.NewPedanticRegistry()
+	regDisabled.MustRegister(colDisabled)
+	const wantDisabled = `
+# HELP voltrash_expiry_paused Whether automatic expiration reclamation is paused (1 for paused, 0 for active).
+# TYPE voltrash_expiry_paused gauge
+voltrash_expiry_paused 0
+# HELP voltrash_overdue_trashed_volumes Current number of trashed PersistentVolumes whose expiration time has passed.
+# TYPE voltrash_overdue_trashed_volumes gauge
+voltrash_overdue_trashed_volumes{storageclass="fast"} 1
+`
+	if err := testutil.GatherAndCompare(regDisabled, strings.NewReader(wantDisabled),
+		"voltrash_expiry_paused",
+		"voltrash_overdue_trashed_volumes",
+		"voltrash_expiring_soon_volumes",
+	); err != nil {
+		t.Fatalf("disabled threshold metrics mismatch:\n%v", err)
 	}
 }
 
 func TestRecordOperationIncrementsCounter(t *testing.T) {
-	before := testutil.ToFloat64(OperationsTotal.WithLabelValues(OpPurge, ResultSuccess))
-	RecordOperation(OpPurge, ResultSuccess)
-	after := testutil.ToFloat64(OperationsTotal.WithLabelValues(OpPurge, ResultSuccess))
-	if after != before+1 {
-		t.Fatalf("OperationsTotal(purge, success) = %v, want %v", after, before+1)
+	for _, tc := range []struct{ op, res string }{
+		{OpPurge, ResultSuccess},
+		{OpRetention, ResultCapped},
+		{OpQuota, ResultExceeded},
+		{OpQuota, ResultEvicted},
+		{OpQuota, ResultInvalid},
+	} {
+		before := testutil.ToFloat64(OperationsTotal.WithLabelValues(tc.op, tc.res))
+		RecordOperation(tc.op, tc.res)
+		after := testutil.ToFloat64(OperationsTotal.WithLabelValues(tc.op, tc.res))
+		if after != before+1 {
+			t.Fatalf("OperationsTotal(%s, %s) = %v, want %v", tc.op, tc.res, after, before+1)
+		}
 	}
 }
 

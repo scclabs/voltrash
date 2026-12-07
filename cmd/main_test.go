@@ -1,0 +1,105 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package main
+
+import (
+	"testing"
+	"time"
+
+	"github.com/scclabs/voltrash/internal/trash"
+)
+
+func defaultTestFlags() managerFlags {
+	return managerFlags{
+		defaultRetentionRaw:      "168h",
+		maxRetentionRaw:          "720h",
+		allowPurge:               true,
+		pauseExpiry:              false,
+		expiringSoonThresholdRaw: "24h",
+		maxTrashedVolumesPerNS:   0,
+		maxTrashedBytesPerNSRaw:  "0",
+		quotaExceededPolicyRaw:   trash.QuotaPolicySkip,
+		kubeAPIQPS:               50,
+		kubeAPIBurst:             100,
+		maxConcurrentReconciles:  8,
+	}
+}
+
+func TestValidateFlagsValidConfiguration(t *testing.T) {
+	f := defaultTestFlags()
+	f.includeStorageClassesRaw = "fast, standard"
+	f.excludeStorageClassesRaw = "local-scratch"
+	f.excludeNamespacesRaw = "kube-system, monitoring"
+	f.namespaceSelectorRaw = "voltrash.scclabs.dev/enabled=true"
+	f.maxTrashedVolumesPerNS = 20
+	f.maxTrashedBytesPerNSRaw = "500Gi"
+	f.quotaExceededPolicyRaw = trash.QuotaPolicyEvictOldest
+	f.expiringSoonThresholdRaw = "1d12h"
+
+	cfg, err := validateFlags(&f)
+	if err != nil {
+		t.Fatalf("validateFlags() unexpected error: %v", err)
+	}
+	if cfg.defaultRetention != 168*time.Hour || cfg.maxRetention != 720*time.Hour {
+		t.Fatalf("unexpected retentions: default=%v max=%v", cfg.defaultRetention, cfg.maxRetention)
+	}
+	if cfg.expiringSoonThreshold != 36*time.Hour {
+		t.Fatalf("expiringSoonThreshold = %v, want 36h", cfg.expiringSoonThreshold)
+	}
+	if len(cfg.includeStorageClasses) != 2 || len(cfg.excludeStorageClasses) != 1 || len(cfg.excludeNamespaces) != 2 {
+		t.Fatalf("unexpected CSV sets: inc=%v exc=%v ns=%v",
+			cfg.includeStorageClasses, cfg.excludeStorageClasses, cfg.excludeNamespaces)
+	}
+	if cfg.namespaceSelector == nil || cfg.namespaceSelector.Empty() {
+		t.Fatal("expected non-empty namespaceSelector")
+	}
+	if cfg.maxTrashedVolumesPerNS != 20 || cfg.maxTrashedBytesPerNS != 500*1024*1024*1024 {
+		t.Fatalf("unexpected quotas: vols=%d bytes=%d", cfg.maxTrashedVolumesPerNS, cfg.maxTrashedBytesPerNS)
+	}
+	if cfg.quotaExceededPolicy != trash.QuotaPolicyEvictOldest {
+		t.Fatalf("quotaExceededPolicy = %q, want %q", cfg.quotaExceededPolicy, trash.QuotaPolicyEvictOldest)
+	}
+}
+
+func TestValidateFlagsRejectsInvalidInputs(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*managerFlags)
+	}{
+		{"invalid default-retention", func(f *managerFlags) { f.defaultRetentionRaw = "0h" }},
+		{"invalid max-retention", func(f *managerFlags) { f.maxRetentionRaw = "-1h" }},
+		{"invalid expiring-soon-threshold", func(f *managerFlags) { f.expiringSoonThresholdRaw = "-5m" }},
+		{"invalid namespace-selector", func(f *managerFlags) { f.namespaceSelectorRaw = "a=b=c" }},
+		{"negative max-trashed-volumes", func(f *managerFlags) { f.maxTrashedVolumesPerNS = -1 }},
+		{"invalid max-trashed-bytes", func(f *managerFlags) { f.maxTrashedBytesPerNSRaw = "-10Gi" }},
+		{"fractional max-trashed-bytes", func(f *managerFlags) { f.maxTrashedBytesPerNSRaw = "500m" }},
+		{"invalid quota-exceeded-policy", func(f *managerFlags) { f.quotaExceededPolicyRaw = "reject" }},
+		{"invalid kube-api-qps", func(f *managerFlags) { f.kubeAPIQPS = 0 }},
+		{"invalid kube-api-burst", func(f *managerFlags) { f.kubeAPIBurst = 0 }},
+		{"invalid max-concurrent-reconciles", func(f *managerFlags) { f.maxConcurrentReconciles = 0 }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := defaultTestFlags()
+			tt.mutate(&f)
+			if _, err := validateFlags(&f); err == nil {
+				t.Fatalf("expected error for %s, got nil", tt.name)
+			}
+		})
+	}
+}

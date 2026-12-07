@@ -28,6 +28,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -70,6 +71,7 @@ var _ = BeforeSuite(func() {
 	var err error
 	Expect(corev1.AddToScheme(scheme.Scheme)).To(Succeed())
 	Expect(eventsv1.AddToScheme(scheme.Scheme)).To(Succeed())
+	Expect(storagev1.AddToScheme(scheme.Scheme)).To(Succeed())
 	Expect(voltrashv1alpha1.AddToScheme(scheme.Scheme)).To(Succeed())
 
 	By("bootstrapping test environment")

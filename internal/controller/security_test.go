@@ -23,10 +23,12 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -44,6 +46,9 @@ func newSecurityScheme(t *testing.T) *k8sruntime.Scheme {
 	if err := corev1.AddToScheme(s); err != nil {
 		t.Fatal(err)
 	}
+	if err := storagev1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
 	if err := voltrashv1alpha1.AddToScheme(s); err != nil {
 		t.Fatal(err)
 	}
@@ -57,6 +62,8 @@ func newSecurityClient(t *testing.T, objs ...client.Object) client.Client {
 		WithStatusSubresource(&voltrashv1alpha1.TrashedVolume{}).
 		WithIndex(&corev1.PersistentVolume{}, IndexPVByClaim, IndexPVByClaimFunc).
 		WithIndex(&corev1.PersistentVolume{}, IndexPVByClaimNamespace, IndexPVByClaimNamespaceFunc).
+		WithIndex(&corev1.PersistentVolume{}, IndexPVByStorageClass, IndexPVByStorageClassFunc).
+		WithIndex(&corev1.PersistentVolume{}, IndexPVByTrashedNamespace, IndexPVByTrashedNamespaceFunc).
 		WithObjects(objs...).
 		Build()
 }
@@ -422,7 +429,7 @@ func TestCacheTransformsStripHeavyFieldsPreservingRequiredFields(t *testing.T) {
 		t.Fatal("Skip PVC required fields were lost during transform")
 	}
 
-	// Namespace metadata keeps only trash=skip label and retention annotation.
+	// Namespace metadata keeps only trash=skip label and voltrash annotations when no selector is set.
 	nsMeta := &metav1.PartialObjectMetadata{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "ns-1",
@@ -430,6 +437,9 @@ func TestCacheTransformsStripHeavyFieldsPreservingRequiredFields(t *testing.T) {
 			Labels: map[string]string{trash.LabelTrash: trash.ValueSkip, "team": "drop"},
 			Annotations: map[string]string{
 				trash.AnnotationRetention:          "72h",
+				trash.AnnotationAllowPurge:         "false",
+				trash.AnnotationMaxTrashedVolumes:  "10",
+				trash.AnnotationMaxTrashedBytes:    "50Gi",
 				corev1.LastAppliedConfigAnnotation: `{"kind":"Namespace"}`,
 				"foo":                              "bar",
 			},
@@ -441,8 +451,68 @@ func TestCacheTransformsStripHeavyFieldsPreservingRequiredFields(t *testing.T) {
 	if nsMeta.Annotations["foo"] != "" || nsMeta.Annotations[corev1.LastAppliedConfigAnnotation] != "" || nsMeta.Labels["team"] != "" {
 		t.Fatal("Namespace unused fields were not stripped")
 	}
-	if nsMeta.UID != "uid-1" || nsMeta.Labels[trash.LabelTrash] != trash.ValueSkip || nsMeta.Annotations[trash.AnnotationRetention] != "72h" {
+	if nsMeta.UID != "uid-1" ||
+		nsMeta.Labels[trash.LabelTrash] != trash.ValueSkip ||
+		nsMeta.Annotations[trash.AnnotationRetention] != "72h" ||
+		nsMeta.Annotations[trash.AnnotationAllowPurge] != "false" ||
+		nsMeta.Annotations[trash.AnnotationMaxTrashedVolumes] != "10" ||
+		nsMeta.Annotations[trash.AnnotationMaxTrashedBytes] != "50Gi" {
 		t.Fatal("Namespace required fields were lost during transform")
+	}
+
+	// Namespace transform with selector preserves selector keys while dropping unrelated labels.
+	sel, err := labels.Parse("voltrash.scclabs.dev/enabled=true,tier in (prod,staging)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nsSelMeta := &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ns-sel",
+			UID:  "uid-sel",
+			Labels: map[string]string{
+				"voltrash.scclabs.dev/enabled": "true",
+				"tier":                         "prod",
+				"unrelated":                    "drop",
+			},
+			Annotations: map[string]string{
+				trash.AnnotationAllowPurge: "", // empty must be kept to fail closed
+			},
+		},
+	}
+	if _, err := newNamespaceTransform(sel)(nsSelMeta); err != nil {
+		t.Fatal(err)
+	}
+	if nsSelMeta.Labels["unrelated"] != "" {
+		t.Fatal("Namespace selector transform failed to strip unrelated label")
+	}
+	if !sel.Matches(labels.Set(nsSelMeta.Labels)) {
+		t.Fatalf("Namespace selector transform lost selector labels: %v", nsSelMeta.Labels)
+	}
+	if _, exists := nsSelMeta.Annotations[trash.AnnotationAllowPurge]; !exists {
+		t.Fatal("Namespace transform dropped empty allow-purge annotation needed for fail-closed check")
+	}
+
+	// StorageClass metadata keeps only trash=skip label and retention annotation.
+	scMeta := &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "sc-fast",
+			UID:    "uid-sc-1",
+			Labels: map[string]string{trash.LabelTrash: trash.ValueSkip, "env": "drop"},
+			Annotations: map[string]string{
+				trash.AnnotationRetention:          "48h",
+				corev1.LastAppliedConfigAnnotation: `{"kind":"StorageClass"}`,
+				"other":                            "drop",
+			},
+		},
+	}
+	if _, err := transformStorageClass(scMeta); err != nil {
+		t.Fatal(err)
+	}
+	if scMeta.Labels["env"] != "" || scMeta.Annotations["other"] != "" || scMeta.Annotations[corev1.LastAppliedConfigAnnotation] != "" {
+		t.Fatal("StorageClass unused metadata was not stripped")
+	}
+	if !trash.IsSkipped(scMeta.Labels) || scMeta.Annotations[trash.AnnotationRetention] != "48h" {
+		t.Fatal("StorageClass required fields were lost during transform")
 	}
 
 	// TrashedVolume transform strips user annotations/labels/finalizers to block memory bloat DoS.

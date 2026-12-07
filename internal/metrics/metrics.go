@@ -20,6 +20,7 @@ package metrics
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
@@ -43,6 +44,7 @@ const (
 	OpPurge     = "purge"
 	OpExpire    = "expire"
 	OpRetention = "retention"
+	OpQuota     = "quota"
 
 	// Result label values for voltrash_operations_total.
 	ResultSuccess  = "success"
@@ -51,6 +53,9 @@ const (
 	ResultInvalid  = "invalid"
 	ResultRejected = "rejected"
 	ResultDisabled = "disabled"
+	ResultCapped   = "capped"
+	ResultExceeded = "exceeded"
+	ResultEvicted  = "evicted"
 
 	labelStorageClass = "storageclass"
 	labelNamespace    = "namespace"
@@ -101,6 +106,24 @@ var (
 		[]string{labelPhase},
 		nil,
 	)
+	expiryPausedDesc = prometheus.NewDesc(
+		"voltrash_expiry_paused",
+		"Whether automatic expiration reclamation is paused (1 for paused, 0 for active).",
+		nil,
+		nil,
+	)
+	overdueTrashedVolumesDesc = prometheus.NewDesc(
+		"voltrash_overdue_trashed_volumes",
+		"Current number of trashed PersistentVolumes whose expiration time has passed.",
+		[]string{labelStorageClass},
+		nil,
+	)
+	expiringSoonVolumesDesc = prometheus.NewDesc(
+		"voltrash_expiring_soon_volumes",
+		"Current number of trashed PersistentVolumes expiring within the configured expiring-soon threshold.",
+		[]string{labelStorageClass},
+		nil,
+	)
 )
 
 func init() {
@@ -123,6 +146,7 @@ type trashedPVState struct {
 	nsUID        string
 	tvUID        string
 	bytes        float64
+	expireAt     time.Time
 }
 
 type tvState struct {
@@ -131,10 +155,38 @@ type tvState struct {
 	active bool
 }
 
+// CollectorOption configures optional behavior of a Collector.
+type CollectorOption func(*Collector)
+
+// WithExpiryPaused configures the value reported by voltrash_expiry_paused.
+func WithExpiryPaused(paused bool) CollectorOption {
+	return func(c *Collector) {
+		c.expiryPaused = paused
+	}
+}
+
+// WithExpiringSoonThreshold configures the lookahead window for
+// voltrash_expiring_soon_volumes. Non-positive durations disable reporting.
+func WithExpiringSoonThreshold(d time.Duration) CollectorOption {
+	return func(c *Collector) {
+		c.expiringSoonThreshold = d
+	}
+}
+
+// WithNow overrides the clock used for overdue and expiring-soon evaluation.
+func WithNow(now func() time.Time) CollectorOption {
+	return func(c *Collector) {
+		c.now = now
+	}
+}
+
 // Collector exports drift-free cluster gauges maintained incrementally from
 // shared informer events, avoiding deep-copy full cache scans on every scrape.
 type Collector struct {
-	elected <-chan struct{}
+	elected               <-chan struct{}
+	expiryPaused          bool
+	expiringSoonThreshold time.Duration
+	now                   func() time.Time
 
 	mu           sync.RWMutex
 	managedSC    map[string]string
@@ -149,8 +201,8 @@ type Collector struct {
 // NewCollector returns a Prometheus Collector ready to attach to a manager's
 // shared informers via SetupWithCache. When elected is non-nil (e.g. mgr.Elected()),
 // standby replicas suppress cluster-wide gauges until they win leader election.
-func NewCollector(elected <-chan struct{}) *Collector {
-	return &Collector{
+func NewCollector(elected <-chan struct{}, opts ...CollectorOption) *Collector {
+	c := &Collector{
 		elected:      elected,
 		managedSC:    make(map[string]string),
 		managedCount: make(map[string]int),
@@ -160,6 +212,19 @@ func NewCollector(elected <-chan struct{}) *Collector {
 		liveTVUIDs:   make(map[types.UID]int),
 		phaseCount:   make(map[string]int),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+func (c *Collector) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 // SetupWithCache registers zero-copy event handlers on the shared PersistentVolume,
@@ -243,12 +308,14 @@ func (c *Collector) ObservePV(obj any) {
 	if qty := pv.Spec.Capacity.Storage(); qty != nil && qty.Value() > 0 {
 		storageBytes = float64(qty.Value())
 	}
+	expireAt, _ := trash.ExpireAtFrom(pv.Annotations)
 	c.trashed[pv.Name] = trashedPVState{
 		namespace:    ns,
 		storageClass: sc,
 		nsUID:        pv.Annotations[trash.AnnotationNamespaceUID],
 		tvUID:        pv.Annotations[trash.AnnotationTrashedVolumeUID],
 		bytes:        storageBytes,
+		expireAt:     expireAt,
 	}
 }
 
@@ -369,6 +436,9 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- orphanTrashedVolumesDesc
 	ch <- orphanTrashedBytesDesc
 	ch <- trashedVolumeObjectsDesc
+	ch <- expiryPausedDesc
+	ch <- overdueTrashedVolumesDesc
+	ch <- expiringSoonVolumesDesc
 }
 
 // Collect implements prometheus.Collector.
@@ -381,6 +451,12 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 		}
 	}
 
+	pausedVal := 0.0
+	if c.expiryPaused {
+		pausedVal = 1.0
+	}
+	ch <- prometheus.MustNewConstMetric(expiryPausedDesc, prometheus.GaugeValue, pausedVal)
+
 	c.mu.RLock()
 	for sc, count := range c.managedCount {
 		ch <- prometheus.MustNewConstMetric(managedVolumesDesc, prometheus.GaugeValue, float64(count), sc)
@@ -390,10 +466,18 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	if len(c.trashed) > 0 {
+		now := c.currentTime()
+		var expiringDeadline time.Time
+		if c.expiringSoonThreshold > 0 {
+			expiringDeadline = now.Add(c.expiringSoonThreshold)
+		}
+
 		trashedCount := make(map[nsSCKey]float64)
 		trashedBytes := make(map[nsSCKey]float64)
 		orphanCount := make(map[string]float64)
 		orphanBytes := make(map[string]float64)
+		overdueCount := make(map[string]float64)
+		expiringSoonCount := make(map[string]float64)
 
 		for _, st := range c.trashed {
 			key := nsSCKey{namespace: st.namespace, storageClass: st.storageClass}
@@ -404,6 +488,14 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 				orphanCount[st.storageClass]++
 				orphanBytes[st.storageClass] += st.bytes
 			}
+
+			if !st.expireAt.IsZero() {
+				if !st.expireAt.After(now) {
+					overdueCount[st.storageClass]++
+				} else if c.expiringSoonThreshold > 0 && !st.expireAt.After(expiringDeadline) {
+					expiringSoonCount[st.storageClass]++
+				}
+			}
 		}
 
 		for key, count := range trashedCount {
@@ -413,6 +505,12 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 		for sc, count := range orphanCount {
 			ch <- prometheus.MustNewConstMetric(orphanTrashedVolumesDesc, prometheus.GaugeValue, count, sc)
 			ch <- prometheus.MustNewConstMetric(orphanTrashedBytesDesc, prometheus.GaugeValue, orphanBytes[sc], sc)
+		}
+		for sc, count := range overdueCount {
+			ch <- prometheus.MustNewConstMetric(overdueTrashedVolumesDesc, prometheus.GaugeValue, count, sc)
+		}
+		for sc, count := range expiringSoonCount {
+			ch <- prometheus.MustNewConstMetric(expiringSoonVolumesDesc, prometheus.GaugeValue, count, sc)
 		}
 	}
 	c.mu.RUnlock()
