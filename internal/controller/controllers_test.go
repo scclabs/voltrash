@@ -228,11 +228,10 @@ var _ = Describe("voltrash controllers", func() {
 			}, timeout, interval).Should(Succeed())
 		})
 
-		It("migrates legacy trash=true Bound PVCs preserving expire-at and deletes Pending ones", func() {
-			// Pending legacy trashed PVC is deleted directly.
+		It("ignores PVCs labeled with trash=true without deleting or migrating them", func() {
 			pending := &corev1.PersistentVolumeClaim{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      "legacy-pending",
+					Name:      "trash-label-pending",
 					Namespace: "ns-plain",
 					Labels:    map[string]string{trash.LabelTrash: trash.ValueTrue},
 				},
@@ -244,32 +243,29 @@ var _ = Describe("voltrash controllers", func() {
 				},
 			}
 			Expect(k8sClient.Create(ctx, pending)).To(Succeed())
+
+			createBoundPair("ns-custom", "trash-label-bound", "pv-trash-label-bound", corev1.PersistentVolumeReclaimDelete)
 			Eventually(func(g Gomega) {
-				cur := &corev1.PersistentVolumeClaim{}
-				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-plain", Name: "legacy-pending"}, cur)
-				g.Expect(apierrors.IsNotFound(err) || (err == nil && !cur.DeletionTimestamp.IsZero())).To(BeTrue())
+				g.Expect(readPV("pv-trash-label-bound").Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
 			}, timeout, interval).Should(Succeed())
 
-			// Bound legacy trashed PVC copies expire-at to PV and deletes the PVC.
-			createBoundPair("ns-custom", "legacy-bound", "pv-legacy-bound", corev1.PersistentVolumeReclaimDelete)
-			Eventually(func(g Gomega) {
-				g.Expect(readPV("pv-legacy-bound").Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
-			}, timeout, interval).Should(Succeed())
-
-			customExpire := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Second)
-			pvc := readPVC("ns-custom", "legacy-bound")
+			pvc := readPVC("ns-custom", "trash-label-bound")
 			patch := client.MergeFrom(pvc.DeepCopy())
 			pvc.Labels = map[string]string{trash.LabelTrash: trash.ValueTrue}
-			pvc.Annotations = map[string]string{trash.AnnotationExpireAt: customExpire.Format(time.RFC3339)}
+			pvc.Annotations = map[string]string{trash.AnnotationExpireAt: time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)}
 			Expect(k8sClient.Patch(ctx, pvc, patch)).To(Succeed())
 
-			Eventually(func(g Gomega) {
-				pv := readPV("pv-legacy-bound")
-				g.Expect(pv.Annotations).To(HaveKeyWithValue(trash.AnnotationExpireAt, customExpire.Format(time.RFC3339)))
-				cur := &corev1.PersistentVolumeClaim{}
-				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-custom", Name: "legacy-bound"}, cur)
-				g.Expect(apierrors.IsNotFound(err) || (err == nil && !cur.DeletionTimestamp.IsZero())).To(BeTrue())
-			}, timeout, interval).Should(Succeed())
+			Consistently(func(g Gomega) {
+				pendingCur := readPVC("ns-plain", "trash-label-pending")
+				g.Expect(pendingCur.DeletionTimestamp.IsZero()).To(BeTrue())
+
+				boundCur := readPVC("ns-custom", "trash-label-bound")
+				g.Expect(boundCur.DeletionTimestamp.IsZero()).To(BeTrue())
+
+				pv := readPV("pv-trash-label-bound")
+				g.Expect(pv.Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+				g.Expect(pv.Annotations).NotTo(HaveKey(trash.AnnotationExpireAt))
+			}, 2*time.Second, interval).Should(Succeed())
 		})
 	})
 
@@ -671,22 +667,6 @@ var _ = Describe("voltrash controllers", func() {
 			Eventually(func(g Gomega) {
 				g.Expect(readPV("pv-abandon").Spec.ClaimRef.UID).To(Equal(pvc.UID))
 			}, timeout, interval).Should(Succeed())
-		})
-
-		It("deletes a legacy trashed PVC on an unmanaged volume once it expires", func() {
-			createBoundPair("ns-plain", "legacy-static", "pv-legacy-static", corev1.PersistentVolumeReclaimRetain)
-			pvc := readPVC("ns-plain", "legacy-static")
-			patch := client.MergeFrom(pvc.DeepCopy())
-			pvc.Labels = map[string]string{trash.LabelTrash: trash.ValueTrue}
-			pvc.Annotations = map[string]string{trash.AnnotationExpireAt: time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)}
-			Expect(k8sClient.Patch(ctx, pvc, patch)).To(Succeed())
-
-			Eventually(func(g Gomega) {
-				cur := &corev1.PersistentVolumeClaim{}
-				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-plain", Name: "legacy-static"}, cur)
-				g.Expect(apierrors.IsNotFound(err) || (err == nil && !cur.DeletionTimestamp.IsZero())).To(BeTrue())
-			}, timeout, interval).Should(Succeed())
-			Expect(readPV("pv-legacy-static").Labels).NotTo(HaveKey(trash.LabelManaged))
 		})
 	})
 })

@@ -46,36 +46,27 @@ func TestLabelHelpers(t *testing.T) {
 	}
 }
 
-func TestExpireAtFromAndExpireAt(t *testing.T) {
+func TestExpireAtFrom(t *testing.T) {
 	want := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
-
-	if got, ok := ExpireAtFrom(map[string]string{AnnotationExpireAt: want.Format(time.RFC3339)}); !ok || !got.Equal(want) {
-		t.Fatalf("ExpireAtFrom() = (%v, %v), want (%v, true)", got, ok, want)
-	}
-	if _, ok := ExpireAtFrom(map[string]string{AnnotationExpireAt: "not-a-time"}); ok {
-		t.Fatal("ExpireAtFrom() accepted malformed timestamp")
-	}
 
 	tests := []struct {
 		name        string
-		labels      map[string]string
 		annotations map[string]string
 		wantOK      bool
 	}{
-		{"valid annotation RFC3339", nil, map[string]string{AnnotationExpireAt: want.Format(time.RFC3339)}, true},
-		{"valid label compact UTC", map[string]string{AnnotationExpireAt: want.Format(compactTimestampLayout)}, nil, true},
-		{"missing", nil, nil, false},
-		{"malformed", nil, map[string]string{AnnotationExpireAt: "tomorrow"}, false},
+		{"valid RFC3339", map[string]string{AnnotationExpireAt: want.Format(time.RFC3339)}, true},
+		{"missing", nil, false},
+		{"empty", map[string]string{AnnotationExpireAt: ""}, false},
+		{"malformed", map[string]string{AnnotationExpireAt: "not-a-time"}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Labels: tt.labels, Annotations: tt.annotations}}
-			got, ok := ExpireAt(pvc)
+			got, ok := ExpireAtFrom(tt.annotations)
 			if ok != tt.wantOK {
-				t.Fatalf("ExpireAt() ok = %v, want %v", ok, tt.wantOK)
+				t.Fatalf("ExpireAtFrom() ok = %v, want %v", ok, tt.wantOK)
 			}
 			if ok && !got.Equal(want) {
-				t.Errorf("ExpireAt() = %v, want %v", got, want)
+				t.Errorf("ExpireAtFrom() = %v, want %v", got, want)
 			}
 		})
 	}
