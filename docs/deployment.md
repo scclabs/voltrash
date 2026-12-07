@@ -4,10 +4,11 @@
 
 ```bash
 helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
-  --version 0.5.1 \
   --namespace voltrash-system --create-namespace \
   --set defaultRetention=168h
 ```
+
+默认拉取最新已发布 Chart；如需锁定特定版本，可追加 `--version <version>`（版本列表见 [GitHub Releases](https://github.com/scclabs/voltrash/releases)）。
 
 `voltrash` 无任何外部 CRD 或 ConfigMap 依赖，开箱即用。若需为特定命名空间定制保留期，直接在该命名空间设置 `voltrash.scclabs.dev/retention` 注解（例如 `72h`、`7d`）。
 

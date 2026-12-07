@@ -1,6 +1,6 @@
 # voltrash
 
-Kubernetes 存储卷回收站算子（API 组 `voltrash.scclabs.dev/v1alpha1`，目标版本 `0.5.1`）。
+Kubernetes 存储卷回收站算子（API 组 `voltrash.scclabs.dev/v1alpha1`）。
 
 `voltrash` 通过提前将动态持久卷（PV）的回收策略托管为 `Retain` 实现原生删除保护。用户直接使用 `kubectl delete pvc`、`helm uninstall`、GitOps Prune 甚至 `kubectl delete ns` 时，底层 PV 自动保留并在原命名空间生成 `TrashedVolume`（简称 `vt`）供租户自助恢复；保留期到期后自动还原为 `Delete` 策略交由 CSI 驱动释放存储空间。
 
@@ -19,11 +19,10 @@ Kubernetes 存储卷回收站算子（API 组 `voltrash.scclabs.dev/v1alpha1`，
 
 ## 快速开始
 
-安装 Chart：
+安装 Chart（默认拉取最新已发布版本，如需锁定版本可追加 `--version <version>`，版本列表见 [GitHub Releases](https://github.com/scclabs/voltrash/releases)）：
 
 ```bash
 helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
-  --version 0.5.1 \
   --namespace voltrash-system --create-namespace \
   --set defaultRetention=168h
 ```

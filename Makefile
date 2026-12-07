@@ -71,9 +71,15 @@ build: manifests generate fmt vet ## Build the manager binary.
 run: manifests generate fmt vet ## Run the operator from your host against the current kubeconfig context.
 	go run ./cmd/main.go --default-retention "$(DEFAULT_RETENTION)"
 
+PLATFORMS ?= linux/amd64,linux/arm64
+
 .PHONY: docker-build
-docker-build: ## Build the manager image.
-	$(CONTAINER_TOOL) build -t ${IMG} .
+docker-build: ## Build the manager image (set PLATFORM=linux/amd64 to cross-build).
+	$(CONTAINER_TOOL) build $(if $(PLATFORM),--platform $(PLATFORM)) -t ${IMG} .
+
+.PHONY: docker-buildx
+docker-buildx: ## Build and push multi-arch manager image via buildx.
+	$(CONTAINER_TOOL) buildx build --platform=$(PLATFORMS) -t ${IMG} --push .
 
 .PHONY: docker-push
 docker-push: ## Push the manager image.
@@ -83,7 +89,7 @@ docker-push: ## Push the manager image.
 
 HELM ?= helm
 CHART_DIR ?= charts/voltrash
-CHART_VERSION ?= 0.5.1
+CHART_VERSION ?= $(shell v=$$(git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --abbrev=0 2>/dev/null | sed 's/^v//'); if [ -n "$$v" ]; then printf '%s' "$$v"; else awk '/^version:/{print $$2; exit}' $(CHART_DIR)/Chart.yaml; fi)
 CHART_REPO ?= oci://ghcr.io/scclabs/charts
 
 .PHONY: helm-lint
