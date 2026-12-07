@@ -3,12 +3,13 @@
 ## 项目结构
 
 ```text
-api/v1alpha1/                  TrashedVolume CRD 类型与 CEL 校验定义
-cmd/                           Manager 入口（参数解析、最小 Scheme 与双控制器注册）
+api/v1alpha1/                  TrashedVolume CRD 类型（Spec/Status）与 CEL 校验定义
+cmd/                           Manager 入口（参数解析、最小 Scheme、指标采集器与双控制器注册）
 internal/trash/                标签/注解约定、TrashedVolume 命名、时长与过期解析及保留期查找
+internal/metrics/              基于共享 Informer 增量维护的 Prometheus 业务指标采集器与操作计数器
 internal/controller/           ProtectReconciler 与 TrashReconciler、Informer 裁剪缓存、Merge Patch 及测试/压测
 config/                        Kustomize CRD、RBAC、Manager 部署清单
-charts/voltrash/               Helm Chart（含 crds/ 与可选聚合租户角色）
+charts/voltrash/               Helm Chart（含 crds/、指标 Service/ServiceMonitor 与可选聚合租户角色）
 ```
 
 ## 开发与校验命令

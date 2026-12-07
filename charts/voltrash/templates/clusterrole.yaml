@@ -49,3 +49,25 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - voltrash.scclabs.dev
+  resources:
+  - trashedvolumes/status
+  verbs:
+  - get
+  - patch
+  - update
+{{- if and .Values.metrics.enabled .Values.metrics.secure }}
+- apiGroups:
+  - authentication.k8s.io
+  resources:
+  - tokenreviews
+  verbs:
+  - create
+- apiGroups:
+  - authorization.k8s.io
+  resources:
+  - subjectaccessreviews
+  verbs:
+  - create
+{{- end }}

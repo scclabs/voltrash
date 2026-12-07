@@ -251,6 +251,7 @@ func BenchmarkTrashIntakeReleasedPVBatch(b *testing.B) {
 				}
 				c := fake.NewClientBuilder().
 					WithScheme(s).
+					WithStatusSubresource(&voltrashv1alpha1.TrashedVolume{}).
 					WithObjects(objs...).
 					Build()
 				r := &TrashReconciler{

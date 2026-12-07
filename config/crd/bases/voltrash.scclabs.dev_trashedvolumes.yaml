@@ -26,15 +26,27 @@ spec:
     - jsonPath: .spec.storageClassName
       name: StorageClass
       type: string
-    - jsonPath: .spec.expireAt
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.expireAt
       name: Expires
       type: string
-    - jsonPath: .spec.restore
-      name: Restore
-      type: boolean
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
+    - jsonPath: .spec.volumeName
+      name: Volume
+      priority: 1
+      type: string
+    - jsonPath: .status.restoreClaimName
+      name: Target
+      priority: 1
+      type: string
+    - jsonPath: .status.message
+      name: Message
+      priority: 1
+      type: string
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -83,15 +95,31 @@ spec:
                 minLength: 1
                 type: string
               expireAt:
-                description: ExpireAt is when the backing PersistentVolume will be
-                  released for reclamation.
+                description: |-
+                  ExpireAt is the initial expiration timestamp recorded when the volume entered the trash.
+                  Effective expiration (including extensions) is reported in status.expireAt.
                 format: date-time
                 type: string
+              extendUntil:
+                description: |-
+                  ExtendUntil requests extending the volume's expiration time beyond its
+                  initial ExpireAt, subject to the operator's maximum retention policy.
+                  It never shortens an existing expiration time on the backing PV.
+                format: date-time
+                type: string
+              purge:
+                default: false
+                description: |-
+                  Purge triggers immediate reclamation of the backing PersistentVolume before
+                  ExpireAt when set to true, provided the operator allows purge. Once set to
+                  true, it cannot be reverted, and it is mutually exclusive with Restore.
+                type: boolean
               restore:
                 default: false
                 description: |-
                   Restore triggers restoring the volume to a PersistentVolumeClaim in this
                   namespace when set to true. Once set to true, it cannot be reverted.
+                  Mutually exclusive with Purge.
                 type: boolean
               restoreClaimName:
                 description: RestoreClaimName optionally overrides ClaimName when
@@ -149,9 +177,110 @@ spec:
             - message: restore cannot be cleared once set
               rule: '!(has(oldSelf.restore) && oldSelf.restore) || (has(self.restore)
                 && self.restore)'
+            - message: purge cannot be cleared once set
+              rule: '!(has(oldSelf.purge) && oldSelf.purge) || (has(self.purge) &&
+                self.purge)'
+            - message: restore and purge are mutually exclusive
+              rule: '!(has(self.restore) && self.restore && has(self.purge) && self.purge)'
+            - message: extendUntil must be after initial expireAt
+              rule: '!has(self.extendUntil) || self.extendUntil > self.expireAt'
+          status:
+            description: TrashedVolumeStatus reports the observed state of a TrashedVolume.
+            properties:
+              conditions:
+                description: Conditions represent the latest available observations
+                  of the TrashedVolume's state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              expireAt:
+                description: ExpireAt is the effective expiration timestamp synced
+                  from the backing PersistentVolume.
+                format: date-time
+                type: string
+              message:
+                description: Message provides human-readable details about the current
+                  phase or policy feedback.
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is the most recent generation observed
+                  by the controller.
+                format: int64
+                type: integer
+              phase:
+                description: Phase is a high-level summary of the TrashedVolume lifecycle
+                  state.
+                enum:
+                - Trashed
+                - Restoring
+                - RestoreConflict
+                - RestoreInvalid
+                - PurgeDisabled
+                type: string
+              restoreClaimName:
+                description: RestoreClaimName is the effective target PVC name when
+                  restoration is requested.
+                type: string
+            type: object
         required:
         - spec
         type: object
     served: true
     storage: true
-    subresources: {}
+    subresources:
+      status: {}

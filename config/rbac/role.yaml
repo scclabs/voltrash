@@ -48,3 +48,11 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - voltrash.scclabs.dev
+  resources:
+  - trashedvolumes/status
+  verbs:
+  - get
+  - patch
+  - update

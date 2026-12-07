@@ -43,9 +43,16 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
+            {{- if .Values.metrics.enabled }}
+            - --metrics-bind-address=:{{ include "voltrash.metricsPort" . }}
+            - --metrics-secure={{ .Values.metrics.secure }}
+            {{- else }}
             - --metrics-bind-address=0
+            {{- end }}
             - --health-probe-bind-address=:8081
             - --default-retention={{ .Values.defaultRetention }}
+            - --max-retention={{ .Values.maxRetention }}
+            - --allow-purge={{ .Values.allowPurge }}
             - --leader-elect={{ .Values.leaderElection }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
@@ -54,6 +61,11 @@ spec:
             - name: health
               containerPort: 8081
               protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: {{ include "voltrash.metricsScheme" . }}
+              containerPort: {{ include "voltrash.metricsPort" . }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz

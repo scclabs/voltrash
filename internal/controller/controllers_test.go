@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -319,11 +320,20 @@ var _ = Describe("voltrash controllers", func() {
 				g.Expect(ok).To(BeTrue())
 				g.Expect(exp).To(BeTemporally("~", time.Now().Add(time.Hour), 5*time.Minute))
 
-				tv := readTV("ns-custom", tvName)
+				tv := &voltrashv1alpha1.TrashedVolume{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-custom", Name: tvName}, tv)).To(Succeed())
 				g.Expect(pv.Annotations).To(HaveKeyWithValue(trash.AnnotationTrashedVolumeUID, string(tv.UID)))
 				g.Expect(tv.Spec.ClaimName).To(Equal("once-pvc"))
 				g.Expect(tv.Spec.VolumeName).To(Equal("pv-once"))
 				g.Expect(tv.Spec.Restore).To(BeFalse())
+				g.Expect(tv.Spec.Purge).To(BeFalse())
+				g.Expect(tv.Status.Phase).To(Equal(voltrashv1alpha1.TrashedVolumePhaseTrashed))
+				g.Expect(tv.Status.ObservedGeneration).To(Equal(tv.Generation))
+				g.Expect(tv.Status.ExpireAt).NotTo(BeNil())
+				g.Expect(tv.Status.ExpireAt.Time).To(BeTemporally("==", exp))
+				readyCond := apimeta.FindStatusCondition(tv.Status.Conditions, voltrashv1alpha1.ConditionTypeReady)
+				g.Expect(readyCond).NotTo(BeNil())
+				g.Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
 			}, timeout, interval).Should(Succeed())
 
 			// Validate CEL immutability and restoreClaimName pattern on the CRD.
@@ -831,6 +841,188 @@ var _ = Describe("voltrash controllers", func() {
 
 			Eventually(func(g Gomega) {
 				g.Expect(readPV("pv-abandon").Spec.ClaimRef.UID).To(Equal(pvc.UID))
+			}, timeout, interval).Should(Succeed())
+		})
+	})
+
+	Context("purge, retention extension, and events", func() {
+		It("enforces CEL rules on purge and immediately reclaims PV when spec.purge=true", func() {
+			pvc := createBoundPair("ns-plain", "purge-pvc", "pv-purge", corev1.PersistentVolumeReclaimDelete)
+			Eventually(func(g Gomega) {
+				g.Expect(readPV("pv-purge").Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+			}, timeout, interval).Should(Succeed())
+
+			forceDeletePVCAndReleasePV("ns-plain", "purge-pvc", "pv-purge")
+
+			tvName := trash.TrashedVolumeName("purge-pvc", pvc.UID)
+			Eventually(func(g Gomega) {
+				tv := &voltrashv1alpha1.TrashedVolume{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-plain", Name: tvName}, tv)).To(Succeed())
+				g.Expect(tv.Status.Phase).To(Equal(voltrashv1alpha1.TrashedVolumePhaseTrashed))
+			}, timeout, interval).Should(Succeed())
+
+			// CEL rejects setting both restore=true and purge=true simultaneously.
+			both := readTV("ns-plain", tvName)
+			both.Spec.Restore = true
+			both.Spec.Purge = true
+			Expect(k8sClient.Update(ctx, both)).NotTo(Succeed())
+
+			// CEL prevents clearing purge once set to true (tested on a standalone TV).
+			now := metav1.Now()
+			celTV := &voltrashv1alpha1.TrashedVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "cel-purge-check", Namespace: "ns-plain"},
+				Spec: voltrashv1alpha1.TrashedVolumeSpec{
+					ClaimName:   "cel-claim",
+					VolumeName:  "pv-nonexistent",
+					Capacity:    resource.MustParse("1Gi"),
+					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					TrashedAt:   now,
+					ExpireAt:    metav1.NewTime(now.Add(time.Hour)),
+					Purge:       true,
+				},
+			}
+			Expect(k8sClient.Create(ctx, celTV)).To(Succeed())
+			celTV.Spec.Purge = false
+			Expect(k8sClient.Update(ctx, celTV)).NotTo(Succeed())
+			Expect(k8sClient.Delete(ctx, celTV)).To(Succeed())
+
+			// Trigger immediate purge.
+			tv := readTV("ns-plain", tvName)
+			patch := client.MergeFrom(tv.DeepCopy())
+			tv.Spec.Purge = true
+			Expect(k8sClient.Patch(ctx, tv, patch)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				cur := readPV("pv-purge")
+				g.Expect(cur.Spec.PersistentVolumeReclaimPolicy).To(Equal(corev1.PersistentVolumeReclaimDelete))
+				g.Expect(cur.Labels).NotTo(HaveKey(trash.LabelManaged))
+				g.Expect(cur.Labels).NotTo(HaveKey(trash.LabelTrash))
+				g.Expect(cur.Annotations).NotTo(HaveKey(trash.AnnotationExpireAt))
+				g.Expect(cur.Annotations).NotTo(HaveKey(trash.AnnotationTrashedVolume))
+
+				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-plain", Name: tvName}, &voltrashv1alpha1.TrashedVolume{})
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("extends retention within maxRetention, rejects over-limit requests, and syncs admin PV expire-at", func() {
+			pvc := createBoundPair("ns-custom", "extend-pvc", "pv-extend", corev1.PersistentVolumeReclaimDelete)
+			Eventually(func(g Gomega) {
+				g.Expect(readPV("pv-extend").Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+			}, timeout, interval).Should(Succeed())
+
+			forceDeletePVCAndReleasePV("ns-custom", "extend-pvc", "pv-extend")
+
+			tvName := trash.TrashedVolumeName("extend-pvc", pvc.UID)
+			var initialTV *voltrashv1alpha1.TrashedVolume
+			Eventually(func(g Gomega) {
+				tv := &voltrashv1alpha1.TrashedVolume{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-custom", Name: tvName}, tv)).To(Succeed())
+				g.Expect(tv.Status.Phase).To(Equal(voltrashv1alpha1.TrashedVolumePhaseTrashed))
+				g.Expect(tv.Status.ExpireAt).NotTo(BeNil())
+				initialTV = tv.DeepCopy()
+			}, timeout, interval).Should(Succeed())
+
+			// CEL rejects extendUntil <= spec.expireAt.
+			badExtend := initialTV.DeepCopy()
+			earlier := metav1.NewTime(initialTV.Spec.ExpireAt.Add(-10 * time.Minute))
+			badExtend.Spec.ExtendUntil = &earlier
+			Expect(k8sClient.Update(ctx, badExtend)).NotTo(Succeed())
+
+			equalExtend := initialTV.DeepCopy()
+			same := initialTV.Spec.ExpireAt
+			equalExtend.Spec.ExtendUntil = &same
+			Expect(k8sClient.Update(ctx, equalExtend)).NotTo(Succeed())
+
+			// Request exceeding testMaxRetention (72h) is rejected with status condition and Warning event.
+			tooFar := metav1.NewTime(initialTV.Spec.TrashedAt.Add(200 * time.Hour).UTC().Truncate(time.Second))
+			tv := readTV("ns-custom", tvName)
+			patch := client.MergeFrom(tv.DeepCopy())
+			tv.Spec.ExtendUntil = &tooFar
+			Expect(k8sClient.Patch(ctx, tv, patch)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				curTV := readTV("ns-custom", tvName)
+				cond := apimeta.FindStatusCondition(curTV.Status.Conditions, voltrashv1alpha1.ConditionTypeRetentionExtended)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(Equal(eventReasonExtendRejected))
+				g.Expect(curTV.Status.Message).To(ContainSubstring("exceeds maximum retention deadline"))
+				// PV expire-at remains untouched.
+				exp, ok := trash.ExpireAtFrom(readPV("pv-extend").Annotations)
+				g.Expect(ok).To(BeTrue())
+				g.Expect(exp).To(BeTemporally("==", initialTV.Spec.ExpireAt.Time))
+			}, timeout, interval).Should(Succeed())
+
+			// Fixing extendUntil to a valid deadline (48h) updates PV expire-at and status.expireAt.
+			validTarget := initialTV.Spec.TrashedAt.Add(48 * time.Hour).UTC().Truncate(time.Second)
+			validTime := metav1.NewTime(validTarget)
+			tv = readTV("ns-custom", tvName)
+			patch = client.MergeFrom(tv.DeepCopy())
+			tv.Spec.ExtendUntil = &validTime
+			Expect(k8sClient.Patch(ctx, tv, patch)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				exp, ok := trash.ExpireAtFrom(readPV("pv-extend").Annotations)
+				g.Expect(ok).To(BeTrue())
+				g.Expect(exp).To(BeTemporally("==", validTarget))
+
+				curTV := readTV("ns-custom", tvName)
+				g.Expect(curTV.Status.ExpireAt).NotTo(BeNil())
+				g.Expect(curTV.Status.ExpireAt.Time).To(BeTemporally("==", validTarget))
+				g.Expect(curTV.Status.Message).To(BeEmpty())
+				cond := apimeta.FindStatusCondition(curTV.Status.Conditions, voltrashv1alpha1.ConditionTypeRetentionExtended)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(cond.Reason).To(Equal(eventReasonRetentionExtended))
+			}, timeout, interval).Should(Succeed())
+
+			// Cluster admin directly extending PV expire-at syncs to TrashedVolume status.expireAt.
+			adminTarget := initialTV.Spec.TrashedAt.Add(96 * time.Hour).UTC().Truncate(time.Second)
+			pv := readPV("pv-extend")
+			pvPatch := client.MergeFrom(pv.DeepCopy())
+			pv.Annotations[trash.AnnotationExpireAt] = adminTarget.Format(time.RFC3339)
+			Expect(k8sClient.Patch(ctx, pv, pvPatch)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				curTV := readTV("ns-custom", tvName)
+				g.Expect(curTV.Status.ExpireAt).NotTo(BeNil())
+				g.Expect(curTV.Status.ExpireAt.Time).To(BeTemporally("==", adminTarget))
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("emits InvalidRetention Warning event when Namespace retention annotation is malformed", func() {
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name:        "ns-bad-retention",
+				Annotations: map[string]string{trash.AnnotationRetention: "7days"},
+			}}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+			createBoundPair("ns-bad-retention", "bad-ret-pvc", "pv-bad-ret", corev1.PersistentVolumeReclaimDelete)
+			Eventually(func(g Gomega) {
+				g.Expect(readPV("pv-bad-ret").Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+			}, timeout, interval).Should(Succeed())
+
+			forceDeletePVCAndReleasePV("ns-bad-retention", "bad-ret-pvc", "pv-bad-ret")
+
+			Eventually(func(g Gomega) {
+				pv := readPV("pv-bad-ret")
+				g.Expect(pv.Labels).To(HaveKeyWithValue(trash.LabelTrash, trash.ValueTrue))
+				exp, ok := trash.ExpireAtFrom(pv.Annotations)
+				g.Expect(ok).To(BeTrue())
+				g.Expect(exp).To(BeTemporally("~", time.Now().Add(testDefaultRetention), 5*time.Minute))
+
+				evList := &eventsv1.EventList{}
+				g.Expect(k8sClient.List(ctx, evList)).To(Succeed())
+				found := false
+				for i := range evList.Items {
+					e := &evList.Items[i]
+					if e.Regarding.Kind == "Namespace" && e.Regarding.Name == "ns-bad-retention" && e.Reason == eventReasonInvalidRetention {
+						found = true
+						break
+					}
+				}
+				g.Expect(found).To(BeTrue())
 			}, timeout, interval).Should(Succeed())
 		})
 	})

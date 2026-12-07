@@ -21,6 +21,31 @@ extraArgs: []
 # Can be overridden per Namespace via annotation voltrash.scclabs.dev/retention.
 defaultRetention: 168h
 
+# Maximum total retention duration from trashedAt allowed via
+# TrashedVolume.spec.extendUntil (e.g. 720h, 30d; set to 0 to disable the limit).
+maxRetention: 720h
+
+# Allow immediate reclamation when TrashedVolume.spec.purge is set to true.
+allowPurge: true
+
+metrics:
+  # Expose the Prometheus metrics endpoint and Service.
+  enabled: true
+  # Serve metrics over HTTPS with TokenReview/SubjectAccessReview authn/authz.
+  # Set to false to serve plain HTTP (default port 8080) without authn/authz.
+  secure: true
+  # Optional port override; defaults to 8443 when secure=true, 8080 when secure=false.
+  port: null
+  serviceMonitor:
+    # Create a Prometheus Operator ServiceMonitor (requires monitoring.coreos.com/v1 CRD).
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    additionalLabels: {}
+    bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    tlsConfig:
+      insecureSkipVerify: true
+
 rbac:
   # Install aggregated ClusterRoles that automatically aggregate into the
   # built-in Kubernetes view/edit/admin roles.

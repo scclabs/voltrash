@@ -21,6 +21,10 @@ const (
 	// operator flag specifies a positive retention duration.
 	DefaultRetention = 7 * 24 * time.Hour
 
+	// DefaultMaxRetention is the default upper bound on total retention from
+	// trashedAt when tenants extend expiration via TrashedVolume.spec.extendUntil.
+	DefaultMaxRetention = 30 * 24 * time.Hour
+
 	// LabelManaged marks a PersistentVolume whose reclaim policy voltrash
 	// changed from Delete to Retain.
 	LabelManaged = "voltrash.scclabs.dev/managed"
@@ -94,6 +98,11 @@ func TimeFromAnnotation(annotations map[string]string, key string) (time.Time, b
 		}
 	}
 	return time.Time{}, false
+}
+
+// TrashedAtFrom parses the RFC3339 trashed-at timestamp from annotations.
+func TrashedAtFrom(annotations map[string]string) (time.Time, bool) {
+	return TimeFromAnnotation(annotations, AnnotationTrashedAt)
 }
 
 // ExpireAtFrom parses the RFC3339 expiry timestamp from annotations.
@@ -206,19 +215,42 @@ func ParseDuration(raw string) (time.Duration, error) {
 	return d, nil
 }
 
+// ParseNonNegativeDuration parses a duration string where zero ("0", "0s",
+// "0m", "0h", "0d") disables a limit and any other value must satisfy ParseDuration.
+func ParseNonNegativeDuration(raw string) (time.Duration, error) {
+	switch strings.TrimSpace(raw) {
+	case "0", "0s", "0m", "0h", "0d":
+		return 0, nil
+	default:
+		return ParseDuration(raw)
+	}
+}
+
+// ResolveRetentionFromAnnotations parses the Namespace retention annotation
+// from annotations, falling back to defaultRetention (or DefaultRetention when
+// defaultRetention <= 0). When the annotation is present but malformed, it also
+// returns the raw invalid value and parse error for diagnostics.
+func ResolveRetentionFromAnnotations(annotations map[string]string, defaultRetention time.Duration) (time.Duration, string, error) {
+	if defaultRetention <= 0 {
+		defaultRetention = DefaultRetention
+	}
+	raw := annotations[AnnotationRetention]
+	if raw == "" {
+		return defaultRetention, "", nil
+	}
+	d, err := ParseDuration(raw)
+	if err != nil {
+		return defaultRetention, raw, err
+	}
+	return d, "", nil
+}
+
 // RetentionFromAnnotations parses the Namespace retention annotation from
 // annotations, falling back to defaultRetention (or DefaultRetention when
 // defaultRetention <= 0).
 func RetentionFromAnnotations(annotations map[string]string, defaultRetention time.Duration) time.Duration {
-	if defaultRetention <= 0 {
-		defaultRetention = DefaultRetention
-	}
-	if raw := annotations[AnnotationRetention]; raw != "" {
-		if d, err := ParseDuration(raw); err == nil {
-			return d
-		}
-	}
-	return defaultRetention
+	d, _, _ := ResolveRetentionFromAnnotations(annotations, defaultRetention)
+	return d
 }
 
 // Retention returns how long a volume trashed in namespace ns is kept: the
