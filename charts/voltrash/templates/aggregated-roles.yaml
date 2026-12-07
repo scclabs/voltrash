@@ -2,7 +2,7 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "voltrash.fullname" . }}-view
+  name: {{ include "voltrash.suffixedName" (list . "-view") }}
   labels:
     {{- include "voltrash.labels" . | nindent 4 }}
     rbac.authorization.k8s.io/aggregate-to-view: "true"
@@ -19,7 +19,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "voltrash.fullname" . }}-edit
+  name: {{ include "voltrash.suffixedName" (list . "-edit") }}
   labels:
     {{- include "voltrash.labels" . | nindent 4 }}
     rbac.authorization.k8s.io/aggregate-to-edit: "true"

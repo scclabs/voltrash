@@ -20,18 +20,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"maps"
 	"slices"
 	"time"
 
+	"github.com/spf13/pflag"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
+	"k8s.io/apimachinery/pkg/watch"
 
 	"github.com/scclabs/voltrash/internal/trash"
 )
@@ -39,7 +40,10 @@ import (
 const (
 	orphanRecoveryMinExpiryBuffer = 15 * time.Minute
 	orphanRecoveryFallbackView    = "orphan-recovery"
+	rollbackCleanupTimeout        = 10 * time.Second
 )
+
+var recoverOrphanScope = flagScope{kube: true}
 
 type pvRecoveryPatch struct {
 	Metadata pvRecoveryMetadata `json:"metadata"`
@@ -48,6 +52,7 @@ type pvRecoveryPatch struct {
 
 type pvRecoveryMetadata struct {
 	ResourceVersion string             `json:"resourceVersion,omitempty"`
+	UID             types.UID          `json:"uid,omitempty"`
 	Annotations     map[string]*string `json:"annotations"`
 }
 
@@ -67,35 +72,41 @@ type pvRecoveryClaimRef struct {
 func (a *App) runRecoverOrphan(ctx context.Context, opts GlobalOptions, args []string) error {
 	var toNamespace string
 	var claimName string
-	var rawLabels stringSliceFlag
-	var rawAnnotations stringSliceFlag
+	var rawLabels []string
+	var rawAnnotations []string
 	var force bool
+	var yes bool
 	var wait bool
 	var timeout time.Duration
 
-	fs := flag.NewFlagSet(cmdRecoverOrphan, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	bindGlobalFlags(fs, &opts)
+	fs := newSubcommandFlagSet(cmdRecoverOrphan, &opts, recoverOrphanScope)
 	fs.StringVar(&toNamespace, "to-namespace", "", "Target namespace to recover the PV into (required)")
 	fs.StringVar(&claimName, "claim-name", "", "Target PVC name (defaults to pv.spec.claimRef.name)")
-	fs.Var(&rawLabels, flagLabel, "Label k=v to apply to the recovered PVC (repeatable)")
-	fs.Var(&rawAnnotations, flagAnnotation, "Annotation k=v to apply to the recovered PVC (repeatable)")
+	fs.StringArrayVar(&rawLabels, flagLabel, nil, "Label k=v to apply to the recovered PVC (repeatable)")
+	fs.StringArrayVar(&rawAnnotations, flagAnnotation, nil, "Annotation k=v to apply to the recovered PVC (repeatable)")
 	fs.BoolVar(&force, "force", false, "Bypass orphan verification check (dangerous: may take over an active trashed volume)")
+	fs.BoolVarP(&yes, flagYes, "y", false, "Skip interactive confirmation prompt for cross-namespace or --force recovery")
 	fs.BoolVar(&wait, flagWait, false, "Wait until the PVC and PV become Bound")
 	fs.DurationVar(&timeout, flagTimeout, 60*time.Second, "Timeout when waiting for PV/PVC binding")
 
-	pos, err := parseInterspersed(fs, args)
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, pflag.ErrHelp) {
 			return a.printRecoverOrphanUsage()
 		}
 		return err
 	}
+	if err := validatePreParsedGlobalFlags(cmdRecoverOrphan, opts, recoverOrphanScope); err != nil {
+		return err
+	}
+	pos := fs.Args()
 	if len(pos) != 1 {
 		return errors.New("recover-orphan requires exactly one <pv-name> argument")
 	}
 	if toNamespace == "" {
 		return errors.New("--to-namespace is required")
+	}
+	if err := validateNamespaceName(toNamespace); err != nil {
+		return err
 	}
 	if err := validatePositiveTimeout(timeout); err != nil {
 		return err
@@ -125,13 +136,36 @@ func (a *App) runRecoverOrphan(ctx context.Context, opts GlobalOptions, args []s
 		return err
 	}
 
-	pvc := buildRecoveredPVC(pv, targetNS.Name, resolvedClaim, pvcLabels, pvcAnnotations)
-	if err := c.Create(ctx, pvc); err != nil {
+	origNS := ""
+	if pv.Spec.ClaimRef != nil {
+		origNS = pv.Spec.ClaimRef.Namespace
+	}
+	crossNS := origNS != targetNS.Name
+	if !yes && (force || crossNS) {
+		lines := []string{
+			"WARNING: Cluster-admin orphan recovery will rebind persistent storage:",
+			fmt.Sprintf("  pv/%s  original=%s/%s  ->  target=%s/%s",
+				pv.Name, valueOrDash(origNS), valueOrDash(claimRefName(pv)), targetNS.Name, resolvedClaim),
+		}
+		if crossNS {
+			lines = append(lines, "  CAUTION: Cross-namespace recovery exposes original tenant data to target namespace "+targetNS.Name+".")
+		}
+		if force {
+			lines = append(lines, "  CAUTION: --force bypasses orphan verification and may take over an active trashed volume.")
+		}
+		if err := confirmPrompt(a.In, a.Err, lines, "Proceed with orphan recovery?"); err != nil {
+			return err
+		}
+	}
+
+	pvcSpec := buildRecoveredPVC(pv, targetNS.Name, resolvedClaim, pvcLabels, pvcAnnotations)
+	createdPVC, err := c.CreatePVC(ctx, targetNS.Name, pvcSpec)
+	if err != nil {
 		return fmt.Errorf("create persistentvolumeclaim %s/%s: %w", targetNS.Name, resolvedClaim, err)
 	}
 
-	if err := a.patchPVForOrphanRecovery(ctx, c, pv, targetNS, pvc); err != nil {
-		a.rollbackUnboundPVC(ctx, c, pvc)
+	if err := a.patchPVForOrphanRecovery(ctx, c, pv, targetNS, createdPVC); err != nil {
+		a.rollbackUnboundPVC(ctx, c, createdPVC)
 		return fmt.Errorf("patch persistentvolume %s: %w", pv.Name, err)
 	}
 
@@ -142,21 +176,28 @@ func (a *App) runRecoverOrphan(ctx context.Context, opts GlobalOptions, args []s
 
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if err := a.waitForOrphanBind(waitCtx, c, pv.Name, targetNS.Name, resolvedClaim); err != nil {
+	if err := a.waitForOrphanBind(waitCtx, c, pv.Name, targetNS.Name, resolvedClaim, createdPVC.UID); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(a.Out, "Recovered orphan pv/%s to bound pvc %s/%s\n", pv.Name, targetNS.Name, resolvedClaim)
 	return err
 }
 
+func claimRefName(pv *corev1.PersistentVolume) string {
+	if pv.Spec.ClaimRef == nil {
+		return ""
+	}
+	return pv.Spec.ClaimRef.Name
+}
+
 func validateOrphanRecovery(
 	ctx context.Context,
-	c client.Client,
+	c Client,
 	pvName, toNamespace, claimName string,
 	force bool,
 ) (*corev1.PersistentVolume, *corev1.Namespace, string, error) {
-	pv := &corev1.PersistentVolume{}
-	if err := c.Get(ctx, types.NamespacedName{Name: pvName}, pv); err != nil {
+	pv, err := c.GetPV(ctx, pvName)
+	if err != nil {
 		return nil, nil, "", fmt.Errorf("get persistentvolume %s: %w", pvName, err)
 	}
 	if !pv.DeletionTimestamp.IsZero() {
@@ -174,8 +215,12 @@ func validateOrphanRecovery(
 	if pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
 		return nil, nil, "", fmt.Errorf("pv/%s reclaim policy must be Retain (current: %s)", pv.Name, pv.Spec.PersistentVolumeReclaimPolicy)
 	}
-	if _, ok := pv.Spec.Capacity[corev1.ResourceStorage]; !ok {
-		return nil, nil, "", fmt.Errorf("pv/%s has no storage capacity", pv.Name)
+	capQty, ok := pv.Spec.Capacity[corev1.ResourceStorage]
+	if !ok || capQty.Sign() <= 0 {
+		return nil, nil, "", fmt.Errorf("pv/%s has no positive storage capacity", pv.Name)
+	}
+	if len(pv.Spec.AccessModes) == 0 {
+		return nil, nil, "", fmt.Errorf("pv/%s has no accessModes", pv.Name)
 	}
 
 	if claimName == "" {
@@ -188,8 +233,8 @@ func validateOrphanRecovery(
 		return nil, nil, "", err
 	}
 
-	targetNS := &corev1.Namespace{}
-	if err := c.Get(ctx, types.NamespacedName{Name: toNamespace}, targetNS); err != nil {
+	targetNS, err := c.GetNamespace(ctx, toNamespace)
+	if err != nil {
 		return nil, nil, "", fmt.Errorf("get target namespace %s: %w", toNamespace, err)
 	}
 	if !targetNS.DeletionTimestamp.IsZero() {
@@ -199,15 +244,14 @@ func validateOrphanRecovery(
 		return nil, nil, "", fmt.Errorf("target namespace %s has no UID", toNamespace)
 	}
 
-	existingPVC := &corev1.PersistentVolumeClaim{}
-	if err := c.Get(ctx, types.NamespacedName{Namespace: toNamespace, Name: claimName}, existingPVC); err == nil {
+	if _, err := c.GetPVC(ctx, toNamespace, claimName); err == nil {
 		return nil, nil, "", fmt.Errorf("target persistentvolumeclaim %s/%s already exists", toNamespace, claimName)
 	} else if !apierrors.IsNotFound(err) {
 		return nil, nil, "", fmt.Errorf("check target persistentvolumeclaim %s/%s: %w", toNamespace, claimName, err)
 	}
 
 	if !force {
-		isOrphan, activeTV, err := inspectPVOrphan(ctx, c, pv)
+		isOrphan, activeTV, err := inspectPVOrphan(ctx, c, pv, targetNS)
 		if err != nil {
 			return nil, nil, "", fmt.Errorf("verify orphan status of pv/%s: %w", pv.Name, err)
 		}
@@ -266,18 +310,9 @@ func buildRecoveredPVC(
 
 // patchPVForOrphanRecovery atomically re-points a Released trashed PV to the
 // newly created target PVC using an optimistic ResourceVersion merge patch.
-//
-// Crucially, it keeps managed=true, Retain, trash=true, a non-empty
-// trashed-volume marker, trashed-volume-uid=AbandonedUID, a future expire-at,
-// and pins claimRef.uid to the newly created PVC UID. Keeping trash=true and
-// trashed-volume non-empty prevents TrashReconciler from treating the still-
-// Released PV as a fresh trash intake (which would create a bogus TrashedVolume
-// or trigger quota eviction/reclamation) before kube-controller-manager
-// transitions the PV to Bound. Once Bound, TrashReconciler.finishRestore clears
-// the trash markers automatically while keeping Retain protection intact.
 func (a *App) patchPVForOrphanRecovery(
 	ctx context.Context,
-	c client.Client,
+	c Client,
 	pv *corev1.PersistentVolume,
 	targetNS *corev1.Namespace,
 	pvc *corev1.PersistentVolumeClaim,
@@ -306,6 +341,7 @@ func (a *App) patchPVForOrphanRecovery(
 	patch := pvRecoveryPatch{
 		Metadata: pvRecoveryMetadata{
 			ResourceVersion: pv.ResourceVersion,
+			UID:             pv.UID,
 			Annotations:     ann,
 		},
 		Spec: pvRecoverySpec{
@@ -323,48 +359,136 @@ func (a *App) patchPVForOrphanRecovery(
 	if err != nil {
 		return err
 	}
-	target := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: pv.Name},
-	}
-	return c.Patch(ctx, target, client.RawPatch(types.MergePatchType, patchBytes))
+	_, err = c.PatchPV(ctx, pv.Name, patchBytes)
+	return err
 }
 
-func (a *App) rollbackUnboundPVC(ctx context.Context, c client.Client, pvc *corev1.PersistentVolumeClaim) {
-	var deleteOpts []client.DeleteOption
-	if pvc.UID != "" {
-		deleteOpts = append(deleteOpts, client.Preconditions{UID: new(pvc.UID)})
+func (a *App) rollbackUnboundPVC(ctx context.Context, c Client, pvc *corev1.PersistentVolumeClaim) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackCleanupTimeout)
+	defer cancel()
+
+	var deleteOpts metav1.DeleteOptions
+	if pvc.UID != "" || pvc.ResourceVersion != "" {
+		pre := &metav1.Preconditions{}
+		if pvc.UID != "" {
+			uid := pvc.UID
+			pre.UID = &uid
+		}
+		if pvc.ResourceVersion != "" {
+			rv := pvc.ResourceVersion
+			pre.ResourceVersion = &rv
+		}
+		deleteOpts.Preconditions = pre
 	}
-	if err := c.Delete(ctx, &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Namespace: pvc.Namespace, Name: pvc.Name},
-	}, deleteOpts...); err != nil && !apierrors.IsNotFound(err) {
+	if err := c.DeletePVC(cleanupCtx, pvc.Namespace, pvc.Name, deleteOpts); err != nil && !apierrors.IsNotFound(err) {
 		_, _ = fmt.Fprintf(a.Err, "Warning: failed to roll back unbound pvc %s/%s: %v\n", pvc.Namespace, pvc.Name, err)
 	}
 }
 
-func (a *App) waitForOrphanBind(ctx context.Context, c client.Client, pvName, targetNS, claimName string) error {
-	pvcKey := types.NamespacedName{Namespace: targetNS, Name: claimName}
-	pvKey := types.NamespacedName{Name: pvName}
-
-	err := pollUntil(ctx, a.pollInterval(), func(pollCtx context.Context) (bool, error) {
-		pvc := &corev1.PersistentVolumeClaim{}
-		if err := c.Get(pollCtx, pvcKey, pvc); err != nil {
-			if apierrors.IsNotFound(err) {
-				return false, fmt.Errorf("target persistentvolumeclaim %s/%s was deleted while waiting to bind", targetNS, claimName)
-			}
-			return false, err
+func (a *App) waitForOrphanBind(
+	ctx context.Context,
+	c Client,
+	pvName, targetNS, claimName string,
+	pvcUID types.UID,
+) error {
+	pvcFieldSel := fields.OneTermEqualSelector("metadata.name", claimName).String()
+	evalPVC := func(pvc *corev1.PersistentVolumeClaim) (bool, error) {
+		if pvcUID != "" && pvc.UID != pvcUID {
+			return false, fmt.Errorf("target persistentvolumeclaim %s/%s was recreated with different UID %q (expected %s)",
+				targetNS, claimName, pvc.UID, pvcUID)
 		}
-		pv := &corev1.PersistentVolume{}
-		if err := c.Get(pollCtx, pvKey, pv); err != nil {
-			return false, err
-		}
-		if pvc.Status.Phase != corev1.ClaimBound || pv.Status.Phase != corev1.VolumeBound {
+		if pvc.Status.Phase != corev1.ClaimBound {
 			return false, nil
 		}
-		if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Namespace != targetNS || pv.Spec.ClaimRef.Name != claimName {
-			return false, fmt.Errorf("pv/%s bound to unexpected claim %v", pvName, pv.Spec.ClaimRef)
+		if pvc.Spec.VolumeName != pvName {
+			return false, fmt.Errorf("target persistentvolumeclaim %s/%s bound to unexpected volume %q (expected %s)",
+				targetNS, claimName, pvc.Spec.VolumeName, pvName)
 		}
 		return true, nil
-	})
+	}
+
+	// Phase 1: watch PVC until ClaimBound (avoids hanging when PV becomes Bound before PVC).
+	err := watchOrPoll(
+		ctx,
+		a.pollInterval(),
+		func(checkCtx context.Context) (bool, string, error) {
+			pvc, getErr := c.GetPVC(checkCtx, targetNS, claimName)
+			if getErr != nil {
+				if apierrors.IsNotFound(getErr) {
+					return false, "", fmt.Errorf("target persistentvolumeclaim %s/%s was deleted while waiting to bind", targetNS, claimName)
+				}
+				return false, "", getErr
+			}
+			done, evalErr := evalPVC(pvc)
+			return done, pvc.ResourceVersion, evalErr
+		},
+		func(watchCtx context.Context, rv string) (watch.Interface, error) {
+			return c.WatchPVC(watchCtx, targetNS, metav1.ListOptions{
+				FieldSelector:   pvcFieldSel,
+				ResourceVersion: rv,
+			})
+		},
+		func(ev watch.Event) (bool, error) {
+			if ev.Type == watch.Deleted {
+				return false, fmt.Errorf("target persistentvolumeclaim %s/%s was deleted while waiting to bind", targetNS, claimName)
+			}
+			pvc, ok := ev.Object.(*corev1.PersistentVolumeClaim)
+			if !ok {
+				return false, nil
+			}
+			return evalPVC(pvc)
+		},
+	)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("timed out waiting for pv/%s and pvc %s/%s to become Bound", pvName, targetNS, claimName)
+		}
+		return err
+	}
+
+	// Phase 2: watch PV until VolumeBound with strictly matching ClaimRef.
+	pvFieldSel := fields.OneTermEqualSelector("metadata.name", pvName).String()
+	evalPV := func(curPV *corev1.PersistentVolume) (bool, error) {
+		if curPV.Status.Phase != corev1.VolumeBound {
+			return false, nil
+		}
+		if curPV.Spec.ClaimRef == nil ||
+			curPV.Spec.ClaimRef.Namespace != targetNS ||
+			curPV.Spec.ClaimRef.Name != claimName ||
+			(pvcUID != "" && curPV.Spec.ClaimRef.UID != pvcUID) {
+			return false, fmt.Errorf("pv/%s bound to unexpected claim %v", pvName, curPV.Spec.ClaimRef)
+		}
+		return true, nil
+	}
+
+	err = watchOrPoll(
+		ctx,
+		a.pollInterval(),
+		func(checkCtx context.Context) (bool, string, error) {
+			curPV, getErr := c.GetPV(checkCtx, pvName)
+			if getErr != nil {
+				return false, "", getErr
+			}
+			done, evalErr := evalPV(curPV)
+			return done, curPV.ResourceVersion, evalErr
+		},
+		func(watchCtx context.Context, rv string) (watch.Interface, error) {
+			return c.WatchPV(watchCtx, metav1.ListOptions{
+				FieldSelector:   pvFieldSel,
+				ResourceVersion: rv,
+			})
+		},
+		func(ev watch.Event) (bool, error) {
+			if ev.Type == watch.Deleted {
+				return false, fmt.Errorf("pv/%s was deleted while waiting to bind", pvName)
+			}
+			curPV, ok := ev.Object.(*corev1.PersistentVolume)
+			if !ok {
+				return false, nil
+			}
+			return evalPV(curPV)
+		},
+	)
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("timed out waiting for pv/%s and pvc %s/%s to become Bound", pvName, targetNS, claimName)
 	}
@@ -383,6 +507,7 @@ Flags:
       --label k=v            Label to apply to the recovered PVC (repeatable)
       --annotation k=v       Annotation to apply to the recovered PVC (repeatable)
       --force                Bypass orphan check (use only when intentionally taking over a trashed PV)
+  -y, --yes                  Skip interactive confirmation prompt for cross-namespace or --force recovery
       --wait                 Wait until both PVC and PV become Bound
       --timeout duration     Wait timeout (default 60s)
 `

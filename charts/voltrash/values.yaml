@@ -4,6 +4,8 @@ image:
   repository: ghcr.io/scclabs/voltrash
   # Defaults to the chart appVersion.
   tag: ""
+  # Optional immutable image digest (e.g. "sha256:..."); takes precedence over tag when set.
+  digest: ""
   pullPolicy: IfNotPresent
 
 nameOverride: ""
@@ -11,8 +13,17 @@ fullnameOverride: ""
 
 replicas: 1
 
-# Leader election is only needed when running more than one replica.
+# Leader election is required when running more than one replica.
 leaderElection: false
+
+# Graceful shutdown window for in-flight reconciles and leader-election lease release.
+terminationGracePeriodSeconds: 30
+
+# Go soft memory limit (set to "" to disable). Tuned below resources.limits.memory.
+gomemlimit: "100MiB"
+
+# Additional environment variables for the manager container.
+env: []
 
 # Extra arguments for the manager binary.
 extraArgs: []
@@ -36,6 +47,14 @@ pauseExpiry: false
 # Threshold before expiration at which ExpiringSoon conditions, events, and metrics
 # are emitted (e.g. 24h, 1d; set to "0" to disable).
 expiringSoonThreshold: 24h
+
+# Controller and Kubernetes client throughput tuning (null uses manager defaults:
+# QPS=50, Burst=100, MaxConcurrentReconciles=8).
+tuning:
+  kubeAPIQPS: null
+  kubeAPIBurst: null
+  maxConcurrentReconciles: null
+  enableHTTP2: false
 
 # Protection scope filtering for Bound PersistentVolumes.
 protection:
@@ -65,12 +84,17 @@ metrics:
   secure: true
   # Optional port override; defaults to 8443 when secure=true, 8080 when secure=false.
   port: null
+  # Optional TLS Secret name containing tls.crt and tls.key for the HTTPS metrics server.
+  certSecretName: ""
   serviceMonitor:
     # Create a Prometheus Operator ServiceMonitor (requires monitoring.coreos.com/v1 CRD).
     enabled: false
     interval: 30s
     scrapeTimeout: 10s
     additionalLabels: {}
+    # Optional Prometheus Operator SafeAuthorization (e.g. {type: Bearer, credentials: {name: ..., key: token}}).
+    # When set, takes precedence over bearerTokenFile.
+    authorization: {}
     bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
     tlsConfig:
       insecureSkipVerify: true
@@ -110,8 +134,12 @@ podDisruptionBudget:
   maxUnavailable: null
 
 networkPolicy:
-  # Create a NetworkPolicy restricting Ingress to the metrics port.
+  # Create a NetworkPolicy restricting Ingress to the metrics port (and optional Egress).
   enabled: false
   # Custom NetworkPolicyPeer entries for metrics ingress; defaults to
   # namespaceSelector: {matchLabels: {metrics: enabled}} when empty.
   metricsIngressFrom: []
+  # Optional podSelector combined with the default namespaceSelector when metricsIngressFrom is empty.
+  metricsIngressPodSelector: {}
+  # Optional Egress rules; when non-empty, Egress is added to policyTypes.
+  egress: []

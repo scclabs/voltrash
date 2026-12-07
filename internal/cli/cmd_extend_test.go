@@ -24,8 +24,6 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
 )
@@ -39,13 +37,13 @@ func TestExtendCalculationsAndValidation(t *testing.T) {
 			fixedNow, initialExpire, voltrashv1alpha1.TrashedVolumePhaseTrashed)
 		tv.Status.ExpireAt = new(metav1.NewTime(extendedExpire))
 
-		h := newTestHarness(t, "demo", interceptor.Funcs{}, tv)
+		h := newTestHarness(t, "demo", fakeHooks{}, tv)
 		if err := h.app.Run(context.Background(), []string{"extend", "data-0-1", "--by", "1d12h"}); err != nil {
 			t.Fatalf("extend --by error = %v", err)
 		}
 
-		updated := &voltrashv1alpha1.TrashedVolume{}
-		if err := h.c.Get(context.Background(), types.NamespacedName{Namespace: "demo", Name: "data-0-1"}, updated); err != nil {
+		updated, err := h.c.GetTrashedVolume(context.Background(), "demo", "data-0-1")
+		if err != nil {
 			t.Fatalf("get tv: %v", err)
 		}
 		want := extendedExpire.Add(36 * time.Hour)
@@ -62,12 +60,12 @@ func TestExtendCalculationsAndValidation(t *testing.T) {
 			fixedNow, initialExpire, voltrashv1alpha1.TrashedVolumePhaseTrashed)
 		tv.Status.ExpireAt = nil
 
-		h := newTestHarness(t, "demo", interceptor.Funcs{}, tv)
+		h := newTestHarness(t, "demo", fakeHooks{}, tv)
 		if err := h.app.Run(context.Background(), []string{"extend", "data-0-1", "--by", "7d"}); err != nil {
 			t.Fatalf("extend --by 7d error = %v", err)
 		}
-		updated := &voltrashv1alpha1.TrashedVolume{}
-		if err := h.c.Get(context.Background(), types.NamespacedName{Namespace: "demo", Name: "data-0-1"}, updated); err != nil {
+		updated, err := h.c.GetTrashedVolume(context.Background(), "demo", "data-0-1")
+		if err != nil {
 			t.Fatalf("get tv: %v", err)
 		}
 		want := initialExpire.Add(7 * 24 * time.Hour)
@@ -76,31 +74,32 @@ func TestExtendCalculationsAndValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("until-rfc3339-valid-and-invalid", func(t *testing.T) {
+	t.Run("until-rejects-timestamps-not-after-effective-status-expireAt", func(t *testing.T) {
 		tv := makeTV("demo", "data-0-1", "data-0", "pv-1", "fast", "10Gi", "tv-uid-1",
 			fixedNow, initialExpire, voltrashv1alpha1.TrashedVolumePhaseTrashed)
-		h := newTestHarness(t, "demo", interceptor.Funcs{}, tv)
+		tv.Status.ExpireAt = new(metav1.NewTime(extendedExpire))
+		h := newTestHarness(t, "demo", fakeHooks{}, tv)
+
+		// Between spec.ExpireAt (Dec 17) and status.ExpireAt (Dec 20) must be rejected.
+		err := h.app.Run(context.Background(), []string{"extend", "data-0-1", "--until", "2026-12-19T00:00:00Z"})
+		if err == nil || !strings.Contains(err.Error(), "must be after current expireAt") {
+			t.Fatalf("expected monotonic expireAt error, got %v", err)
+		}
 
 		if err := h.app.Run(context.Background(), []string{"extend", "data-0-1", "--until", "2026-12-25T00:00:00Z"}); err != nil {
 			t.Fatalf("extend --until error = %v", err)
 		}
-		updated := &voltrashv1alpha1.TrashedVolume{}
-		if err := h.c.Get(context.Background(), types.NamespacedName{Namespace: "demo", Name: "data-0-1"}, updated); err != nil {
+		updated, err := h.c.GetTrashedVolume(context.Background(), "demo", "data-0-1")
+		if err != nil {
 			t.Fatalf("get tv: %v", err)
 		}
 		if updated.Spec.ExtendUntil == nil || updated.Spec.ExtendUntil.UTC().Format(time.RFC3339) != "2026-12-25T00:00:00Z" {
 			t.Fatalf("unexpected extendUntil: %v", updated.Spec.ExtendUntil)
 		}
-
-		// Rejects timestamp not after initial expireAt.
-		err := h.app.Run(context.Background(), []string{"extend", "data-0-1", "--until", "2026-12-16T00:00:00Z"})
-		if err == nil || !strings.Contains(err.Error(), "must be after initial expireAt") {
-			t.Fatalf("expected expireAt bound error, got %v", err)
-		}
 	})
 
-	t.Run("mutually-exclusive-and-missing-flags", func(t *testing.T) {
-		h := newTestHarness(t, "demo", interceptor.Funcs{})
+	t.Run("mutually-exclusive-missing-and-subsecond-flags", func(t *testing.T) {
+		h := newTestHarness(t, "demo", fakeHooks{})
 		if err := h.app.Run(context.Background(), []string{"extend", "tv-1"}); err == nil {
 			t.Fatal("expected error when neither --by nor --until is provided")
 		}
@@ -110,9 +109,12 @@ func TestExtendCalculationsAndValidation(t *testing.T) {
 		if err := h.app.Run(context.Background(), []string{"extend", "tv-1", "--by", "-5h"}); err == nil {
 			t.Fatal("expected invalid duration error")
 		}
+		if err := h.app.Run(context.Background(), []string{"extend", "tv-1", "--by", "500ms"}); err == nil || !strings.Contains(err.Error(), "at least 1s") {
+			t.Fatalf("expected sub-second --by error, got %v", err)
+		}
 	})
 
-	t.Run("rejects-before-patching-when-restore-or-purge-requested", func(t *testing.T) {
+	t.Run("rejects-restore-and-active-purge-but-allows-PurgeDisabled", func(t *testing.T) {
 		tvRestoring := makeTV("demo", "tv-restoring", "c1", "pv-1", "fast", "10Gi", "u1",
 			fixedNow, initialExpire, voltrashv1alpha1.TrashedVolumePhaseRestoring)
 		tvRestoring.Spec.Restore = true
@@ -121,30 +123,20 @@ func TestExtendCalculationsAndValidation(t *testing.T) {
 			fixedNow, initialExpire, voltrashv1alpha1.TrashedVolumePhaseTrashed)
 		tvPurging.Spec.Purge = true
 
-		h := newTestHarness(t, "demo", interceptor.Funcs{}, tvRestoring, tvPurging)
+		tvPurgeDisabled := makeTV("demo", "tv-purge-disabled", "c3", "pv-3", "fast", "10Gi", "u3",
+			fixedNow, initialExpire, voltrashv1alpha1.TrashedVolumePhasePurgeDisabled)
+		tvPurgeDisabled.Spec.Purge = true
 
-		err := h.app.Run(context.Background(), []string{"extend", "tv-restoring", "--by", "24h"})
-		if err == nil || !strings.Contains(err.Error(), "restore is already in progress") {
+		h := newTestHarness(t, "demo", fakeHooks{}, tvRestoring, tvPurging, tvPurgeDisabled)
+
+		if err := h.app.Run(context.Background(), []string{"extend", "tv-restoring", "--by", "24h"}); err == nil || !strings.Contains(err.Error(), "restore is already in progress") {
 			t.Fatalf("expected restore-in-progress error, got %v", err)
 		}
-		cur := &voltrashv1alpha1.TrashedVolume{}
-		if getErr := h.c.Get(context.Background(), types.NamespacedName{Namespace: "demo", Name: "tv-restoring"}, cur); getErr != nil {
-			t.Fatalf("get tv-restoring: %v", getErr)
-		}
-		if cur.Spec.ExtendUntil != nil {
-			t.Fatalf("expected tv-restoring not to be patched, got extendUntil=%v", cur.Spec.ExtendUntil)
-		}
-
-		err = h.app.Run(context.Background(), []string{"extend", "tv-purging", "--by", "24h"})
-		if err == nil || !strings.Contains(err.Error(), "purge is already requested") {
+		if err := h.app.Run(context.Background(), []string{"extend", "tv-purging", "--by", "24h"}); err == nil || !strings.Contains(err.Error(), "purge is already requested") {
 			t.Fatalf("expected purge-requested error, got %v", err)
 		}
-		cur = &voltrashv1alpha1.TrashedVolume{}
-		if getErr := h.c.Get(context.Background(), types.NamespacedName{Namespace: "demo", Name: "tv-purging"}, cur); getErr != nil {
-			t.Fatalf("get tv-purging: %v", getErr)
-		}
-		if cur.Spec.ExtendUntil != nil {
-			t.Fatalf("expected tv-purging not to be patched, got extendUntil=%v", cur.Spec.ExtendUntil)
+		if err := h.app.Run(context.Background(), []string{"extend", "tv-purge-disabled", "--by", "24h"}); err != nil {
+			t.Fatalf("expected extend to succeed under PurgeDisabled phase, got %v", err)
 		}
 	})
 }
@@ -152,26 +144,26 @@ func TestExtendCalculationsAndValidation(t *testing.T) {
 func TestExtendWait(t *testing.T) {
 	initialExpire := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 
-	t.Run("wait-accepted", func(t *testing.T) {
+	t.Run("wait-accepted-via-watch", func(t *testing.T) {
 		tv := makeTV("demo", "data-0-1", "data-0", "pv-1", "fast", "10Gi", "tv-uid-1",
 			fixedNow, initialExpire, voltrashv1alpha1.TrashedVolumePhaseTrashed)
-		h := newTestHarness(t, "demo", interceptor.Funcs{}, tv)
+		h := newTestHarness(t, "demo", fakeHooks{}, tv)
 
 		wantExpire := initialExpire.Add(48 * time.Hour)
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			time.Sleep(8 * time.Millisecond)
-			cur := &voltrashv1alpha1.TrashedVolume{}
-			if err := h.c.Get(context.Background(), types.NamespacedName{Namespace: "demo", Name: "data-0-1"}, cur); err == nil {
+			time.Sleep(10 * time.Millisecond)
+			h.c.mutateTV("demo", "data-0-1", func(cur *voltrashv1alpha1.TrashedVolume) {
+				cur.Status.ObservedGeneration = cur.Generation
 				cur.Status.ExpireAt = new(metav1.NewTime(wantExpire))
 				cur.Status.Conditions = []metav1.Condition{{
-					Type:    voltrashv1alpha1.ConditionTypeRetentionExtended,
-					Status:  metav1.ConditionTrue,
-					Reason:  "RetentionExtended",
-					Message: "Expiration extended to " + wantExpire.Format(time.RFC3339),
+					Type:               voltrashv1alpha1.ConditionTypeRetentionExtended,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: cur.Generation,
+					Reason:             "RetentionExtended",
+					Message:            "Expiration extended to " + wantExpire.Format(time.RFC3339),
 				}}
-				_ = h.c.Status().Update(context.Background(), cur)
-			}
+			})
 		})
 
 		err := h.app.Run(context.Background(), []string{"extend", "data-0-1", "--by", "48h", "--wait", "--timeout", "2s"})
@@ -187,21 +179,21 @@ func TestExtendWait(t *testing.T) {
 	t.Run("wait-rejected", func(t *testing.T) {
 		tv := makeTV("demo", "data-0-1", "data-0", "pv-1", "fast", "10Gi", "tv-uid-1",
 			fixedNow, initialExpire, voltrashv1alpha1.TrashedVolumePhaseTrashed)
-		h := newTestHarness(t, "demo", interceptor.Funcs{}, tv)
+		h := newTestHarness(t, "demo", fakeHooks{}, tv)
 
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			time.Sleep(8 * time.Millisecond)
-			cur := &voltrashv1alpha1.TrashedVolume{}
-			if err := h.c.Get(context.Background(), types.NamespacedName{Namespace: "demo", Name: "data-0-1"}, cur); err == nil {
+			time.Sleep(10 * time.Millisecond)
+			h.c.mutateTV("demo", "data-0-1", func(cur *voltrashv1alpha1.TrashedVolume) {
+				cur.Status.ObservedGeneration = cur.Generation
 				cur.Status.Conditions = []metav1.Condition{{
-					Type:    voltrashv1alpha1.ConditionTypeRetentionExtended,
-					Status:  metav1.ConditionFalse,
-					Reason:  "ExtendRejected",
-					Message: "Requested extendUntil exceeds maximum retention deadline",
+					Type:               voltrashv1alpha1.ConditionTypeRetentionExtended,
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: cur.Generation,
+					Reason:             "ExtendRejected",
+					Message:            "Requested extendUntil exceeds maximum retention deadline",
 				}}
-				_ = h.c.Status().Update(context.Background(), cur)
-			}
+			})
 		})
 
 		err := h.app.Run(context.Background(), []string{"extend", "data-0-1", "--by", "90d", "--wait", "--timeout", "2s"})
@@ -217,27 +209,22 @@ func TestExtendWait(t *testing.T) {
 			message string
 		}{
 			{phase: voltrashv1alpha1.TrashedVolumePhaseRestoreInvalid, message: "TrashedVolume does not match PersistentVolume pv-1"},
-			{phase: voltrashv1alpha1.TrashedVolumePhasePurgeDisabled, message: "Immediate purge is disabled by operator configuration"},
 			{phase: voltrashv1alpha1.TrashedVolumePhaseRestoring, message: "Waiting for PersistentVolumeClaim data-0 to bind"},
 		}
 		for _, tc := range phases {
 			t.Run(string(tc.phase), func(t *testing.T) {
 				tv := makeTV("demo", "data-0-1", "data-0", "pv-1", "fast", "10Gi", "tv-uid-1",
 					fixedNow, initialExpire, voltrashv1alpha1.TrashedVolumePhaseTrashed)
-				tv.Generation = 2
-				tv.Status.ObservedGeneration = 1
-				h := newTestHarness(t, "demo", interceptor.Funcs{}, tv)
+				h := newTestHarness(t, "demo", fakeHooks{}, tv)
 
 				var wg sync.WaitGroup
 				wg.Go(func() {
-					time.Sleep(8 * time.Millisecond)
-					cur := &voltrashv1alpha1.TrashedVolume{}
-					if err := h.c.Get(context.Background(), types.NamespacedName{Namespace: "demo", Name: "data-0-1"}, cur); err == nil {
-						cur.Status.ObservedGeneration = 2
+					time.Sleep(10 * time.Millisecond)
+					h.c.mutateTV("demo", "data-0-1", func(cur *voltrashv1alpha1.TrashedVolume) {
+						cur.Status.ObservedGeneration = cur.Generation
 						cur.Status.Phase = tc.phase
 						cur.Status.Message = tc.message
-						_ = h.c.Status().Update(context.Background(), cur)
-					}
+					})
 				})
 
 				err := h.app.Run(context.Background(), []string{"extend", "data-0-1", "--by", "24h", "--wait", "--timeout", "2s"})

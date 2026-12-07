@@ -1,3 +1,6 @@
+{{- if and (gt (int .Values.replicas) 1) (not .Values.leaderElection) -}}
+{{- fail "leaderElection must be true when replicas > 1" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -30,11 +33,14 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "voltrash.fullname" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 30 }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
       securityContext:
         runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       {{- with .Values.imagePullSecrets }}
@@ -43,12 +49,25 @@ spec:
       {{- end }}
       containers:
         - name: manager
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          image: {{ include "voltrash.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if or .Values.gomemlimit .Values.env }}
+          env:
+            {{- if .Values.gomemlimit }}
+            - name: GOMEMLIMIT
+              value: {{ .Values.gomemlimit | quote }}
+            {{- end }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
           args:
             {{- if .Values.metrics.enabled }}
             - --metrics-bind-address=:{{ include "voltrash.metricsPort" . }}
             - --metrics-secure={{ .Values.metrics.secure }}
+            {{- if and .Values.metrics.secure .Values.metrics.certSecretName }}
+            - --metrics-cert-path=/tmp/k8s-metrics-server/metrics-certs
+            {{- end }}
             {{- else }}
             - --metrics-bind-address=0
             {{- end }}
@@ -58,15 +77,29 @@ spec:
             - --allow-purge={{ .Values.allowPurge }}
             - --pause-expiry={{ .Values.pauseExpiry }}
             - --expiring-soon-threshold={{ .Values.expiringSoonThreshold }}
+            {{- with .Values.tuning }}
+            {{- if not (kindIs "invalid" .kubeAPIQPS) }}
+            - --kube-api-qps={{ .kubeAPIQPS }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .kubeAPIBurst) }}
+            - --kube-api-burst={{ int .kubeAPIBurst }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .maxConcurrentReconciles) }}
+            - --max-concurrent-reconciles={{ int .maxConcurrentReconciles }}
+            {{- end }}
+            {{- if .enableHTTP2 }}
+            - --enable-http2=true
+            {{- end }}
+            {{- end }}
             {{- with .Values.protection }}
             {{- if .includeStorageClasses }}
-            - --include-storage-classes={{ join "," .includeStorageClasses }}
+            - {{ printf "--include-storage-classes=%s" (join "," .includeStorageClasses) | quote }}
             {{- end }}
             {{- if .excludeStorageClasses }}
-            - --exclude-storage-classes={{ join "," .excludeStorageClasses }}
+            - {{ printf "--exclude-storage-classes=%s" (join "," .excludeStorageClasses) | quote }}
             {{- end }}
             {{- if .excludeNamespaces }}
-            - --exclude-namespaces={{ join "," .excludeNamespaces }}
+            - {{ printf "--exclude-namespaces=%s" (join "," .excludeNamespaces) | quote }}
             {{- end }}
             {{- if .namespaceSelector }}
             - {{ printf "--namespace-selector=%s" .namespaceSelector | quote }}
@@ -110,6 +143,18 @@ spec:
             capabilities:
               drop:
                 - ALL
+          {{- if and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.certSecretName }}
+          volumeMounts:
+            - name: metrics-certs
+              mountPath: /tmp/k8s-metrics-server/metrics-certs
+              readOnly: true
+          {{- end }}
+      {{- if and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.certSecretName }}
+      volumes:
+        - name: metrics-certs
+          secret:
+            secretName: {{ .Values.metrics.certSecretName | quote }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

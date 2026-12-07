@@ -18,22 +18,27 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"maps"
+	"hash/fnv"
+	"math"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/validation"
+	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -78,7 +83,10 @@ const (
 	msgPurgeDisabledGlobal = "Immediate purge is disabled by operator configuration"
 	msgExpiryPaused        = "Automatic expiration reclamation is paused by operator configuration"
 
-	maxTrackedConflicts = 10000
+	maxTrackedConflicts  = 10000
+	nsQuotaLockStripes   = 256
+	freshTVPatchAttempts = 3
+	authenticTimeSkew    = 2 * time.Minute
 )
 
 var conflictBackoffSchedule = [...]time.Duration{
@@ -88,11 +96,126 @@ var conflictBackoffSchedule = [...]time.Duration{
 	8 * time.Second,
 	15 * time.Second,
 	30 * time.Second,
+	1 * time.Minute,
+	2 * time.Minute,
+	5 * time.Minute,
 }
 
 type conflictState struct {
 	target   string
 	attempts int
+}
+
+type quotaPVEntry struct {
+	namespace string
+	bytes     int64
+}
+
+// namespaceQuotaTracker maintains O(1) per-namespace trashed volume counts and
+// bytes from shared PV informer events plus optimistic local intake/reclaim
+// updates so quota checks never scan/copy thousands of PVs on intake.
+type namespaceQuotaTracker struct {
+	attached atomic.Bool
+
+	mu      sync.RWMutex
+	byPV    map[string]quotaPVEntry
+	nsCount map[string]int
+	nsBytes map[string]int64
+}
+
+func (t *namespaceQuotaTracker) initLocked() {
+	if t.byPV == nil {
+		t.byPV = make(map[string]quotaPVEntry)
+		t.nsCount = make(map[string]int)
+		t.nsBytes = make(map[string]int64)
+	}
+}
+
+func (t *namespaceQuotaTracker) recordTrashed(pvName, ns string, bytes int64) {
+	if pvName == "" || ns == "" {
+		return
+	}
+	t.mu.Lock()
+	t.initLocked()
+	if prev, ok := t.byPV[pvName]; ok {
+		if prev.namespace == ns && prev.bytes == bytes {
+			t.mu.Unlock()
+			return
+		}
+		t.removeLocked(pvName, prev)
+	}
+	t.byPV[pvName] = quotaPVEntry{namespace: ns, bytes: bytes}
+	t.nsCount[ns]++
+	t.nsBytes[ns] = saturatingAddInt64(t.nsBytes[ns], bytes)
+	t.mu.Unlock()
+}
+
+func (t *namespaceQuotaTracker) recordRemoved(pvName string) {
+	if pvName == "" {
+		return
+	}
+	t.mu.Lock()
+	if prev, ok := t.byPV[pvName]; ok {
+		t.removeLocked(pvName, prev)
+	}
+	t.mu.Unlock()
+}
+
+func (t *namespaceQuotaTracker) removeLocked(pvName string, prev quotaPVEntry) {
+	delete(t.byPV, pvName)
+	if n := t.nsCount[prev.namespace] - 1; n > 0 {
+		t.nsCount[prev.namespace] = n
+		t.nsBytes[prev.namespace] = max(t.nsBytes[prev.namespace]-prev.bytes, 0)
+	} else {
+		delete(t.nsCount, prev.namespace)
+		delete(t.nsBytes, prev.namespace)
+	}
+}
+
+func (t *namespaceQuotaTracker) observePV(obj any) {
+	pv, ok := unwrapPVObject(obj)
+	if !ok {
+		return
+	}
+	if !pv.DeletionTimestamp.IsZero() || !trash.IsManaged(pv.Labels) || !trash.IsTrashed(pv.Labels) || pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Namespace == "" {
+		t.recordRemoved(pv.Name)
+		return
+	}
+	t.recordTrashed(pv.Name, pv.Spec.ClaimRef.Namespace, trash.PVStorageBytes(pv))
+}
+
+func (t *namespaceQuotaTracker) deletePV(obj any) {
+	pv, ok := unwrapPVObject(obj)
+	if !ok {
+		return
+	}
+	t.recordRemoved(pv.Name)
+}
+
+func (t *namespaceQuotaTracker) usageExcluding(ns, excludePV string) (int, int64) {
+	t.mu.RLock()
+	cnt := t.nsCount[ns]
+	bytes := t.nsBytes[ns]
+	if prev, ok := t.byPV[excludePV]; ok && prev.namespace == ns {
+		cnt--
+		bytes -= prev.bytes
+		if bytes < 0 {
+			bytes = 0
+		}
+	}
+	t.mu.RUnlock()
+	return cnt, bytes
+}
+
+func unwrapPVObject(obj any) (*corev1.PersistentVolume, bool) {
+	if pv, ok := obj.(*corev1.PersistentVolume); ok {
+		return pv, true
+	}
+	if tomb, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+		pv, ok := tomb.Obj.(*corev1.PersistentVolume)
+		return pv, ok
+	}
+	return nil, false
 }
 
 // TrashReconciler manages the lifecycle of Released managed PersistentVolumes:
@@ -101,7 +224,7 @@ type conflictState struct {
 // releasing expired volumes back to their original reclaim policy.
 type TrashReconciler struct {
 	client.Client
-	// APIReader bypasses the informer cache for live PVC checks during active
+	// APIReader bypasses the informer cache for live PVC/TV checks during active
 	// restoration and stale-cache guards on expiry. Falls back to Client when nil.
 	APIReader                     client.Reader
 	DefaultRetention              time.Duration
@@ -109,6 +232,7 @@ type TrashReconciler struct {
 	AllowPurge                    bool
 	PauseExpiry                   bool
 	ExpiringSoonThreshold         time.Duration
+	ExpiryJitter                  time.Duration
 	MaxTrashedVolumesPerNamespace int
 	MaxTrashedBytesPerNamespace   int64
 	QuotaExceededPolicy           string
@@ -116,13 +240,17 @@ type TrashReconciler struct {
 	Now                           func() time.Time
 	MaxConcurrentReconciles       int
 
+	pvIndexer    toolscache.Indexer
+	quotaTracker namespaceQuotaTracker
+	nsLocks      [nsQuotaLockStripes]sync.Mutex
+
 	conflictMu sync.Mutex
 	conflicts  map[string]conflictState
 }
 
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=voltrash.scclabs.dev,resources=trashedvolumes,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups=voltrash.scclabs.dev,resources=trashedvolumes/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=voltrash.scclabs.dev,resources=trashedvolumes/status,verbs=get;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 func (r *TrashReconciler) now() time.Time {
@@ -132,18 +260,26 @@ func (r *TrashReconciler) now() time.Time {
 	return time.Now()
 }
 
-func (r *TrashReconciler) recordNormal(regarding, related client.Object, reason, action, note string, args ...any) {
-	if r.Recorder == nil || regarding == nil {
-		return
+func (r *TrashReconciler) defaultRetention() time.Duration {
+	if r.DefaultRetention > 0 {
+		return r.DefaultRetention
 	}
-	r.Recorder.Eventf(regarding, related, corev1.EventTypeNormal, reason, action, note, args...)
+	return trash.DefaultRetention
 }
 
-func (r *TrashReconciler) recordWarning(regarding, related client.Object, reason, action, note string, args ...any) {
-	if r.Recorder == nil || regarding == nil {
-		return
+func (r *TrashReconciler) lockNamespace(ns string) func() {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(ns))
+	mu := &r.nsLocks[h.Sum32()%nsQuotaLockStripes]
+	mu.Lock()
+	return mu.Unlock
+}
+
+func saturatingAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
 	}
-	r.Recorder.Eventf(regarding, related, corev1.EventTypeWarning, reason, action, note, args...)
+	return a + b
 }
 
 func (r *TrashReconciler) resolveRetentionFromMeta(
@@ -151,10 +287,7 @@ func (r *TrashReconciler) resolveRetentionFromMeta(
 	pv *corev1.PersistentVolume,
 	ns *metav1.PartialObjectMetadata,
 ) (time.Duration, error) {
-	defaultRet := r.DefaultRetention
-	if defaultRet <= 0 {
-		defaultRet = trash.DefaultRetention
-	}
+	defaultRet := r.defaultRetention()
 
 	var (
 		resolved   time.Duration
@@ -180,7 +313,7 @@ func (r *TrashReconciler) resolveRetentionFromMeta(
 				"annotation", trash.AnnotationRetention,
 				"value", raw,
 				"error", parseErr.Error())
-			r.recordWarning(ns, pv, eventReasonInvalidRetention, eventActionTrash,
+			recordEvent(r.Recorder, ns, pv, corev1.EventTypeWarning, eventReasonInvalidRetention, eventActionTrash,
 				"Invalid annotation %s=%q on Namespace; falling back to StorageClass or default retention",
 				trash.AnnotationRetention, raw)
 		}
@@ -208,7 +341,7 @@ func (r *TrashReconciler) resolveRetentionFromMeta(
 					"value", raw,
 					"defaultRetention", defaultRet.String(),
 					"error", parseErr.Error())
-				r.recordWarning(sc, pv, eventReasonInvalidRetention, eventActionTrash,
+				recordEvent(r.Recorder, sc, pv, corev1.EventTypeWarning, eventReasonInvalidRetention, eventActionTrash,
 					"Invalid annotation %s=%q on StorageClass; falling back to default retention %s",
 					trash.AnnotationRetention, raw, defaultRet)
 			}
@@ -231,7 +364,7 @@ func (r *TrashReconciler) resolveRetentionFromMeta(
 				"volume", pv.Name,
 				"requested", requested.String(),
 				"effectiveMax", effectiveMax.String())
-			r.recordWarning(sourceObj, pv, eventReasonRetentionCapped, eventActionTrash,
+			recordEvent(r.Recorder, sourceObj, pv, corev1.EventTypeWarning, eventReasonRetentionCapped, eventActionTrash,
 				"Retention annotation %s=%s exceeds maximum retention %s; capped to %s",
 				trash.AnnotationRetention, requested, effectiveMax, effectiveMax)
 		}
@@ -240,7 +373,7 @@ func (r *TrashReconciler) resolveRetentionFromMeta(
 	return resolved, nil
 }
 
-func (r *TrashReconciler) recordConflict(pvName, target string) (time.Duration, bool) {
+func (r *TrashReconciler) recordConflict(pvName, target string, alreadyConflicted bool) (time.Duration, bool) {
 	r.conflictMu.Lock()
 	defer r.conflictMu.Unlock()
 
@@ -251,8 +384,10 @@ func (r *TrashReconciler) recordConflict(pvName, target string) (time.Duration, 
 		}
 		if ok || len(r.conflicts) < maxTrackedConflicts {
 			r.conflicts[pvName] = conflictState{target: target, attempts: 1}
+			return conflictBackoffSchedule[0], !alreadyConflicted
 		}
-		return conflictBackoffSchedule[0], true
+		// Map full: return max backoff cap rather than hot-looping at 1s.
+		return conflictBackoffSchedule[len(conflictBackoffSchedule)-1], !alreadyConflicted
 	}
 
 	idx := min(st.attempts, len(conflictBackoffSchedule)-1)
@@ -322,10 +457,10 @@ func (r *TrashReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 
 	r.clearConflict(pv.Name)
 
-	// Any non-restoring trashed PV whose claimRef UID was cleared (in either
-	// Available or Released phase) must be locked back to its deleted claim UID
+	// Any non-restoring trashed PV whose claimRef UID was cleared or redirected
+	// to a restored PVC attempt must be locked back to its deleted claim UID
 	// so a recreated namespace or unrelated claim can never bind to it.
-	if pv.Spec.ClaimRef.UID == "" {
+	if pvClaimRefNeedsRelock(pv) {
 		pv, err = r.releaseAbandonedRestore(ctx, pv)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -339,6 +474,26 @@ func (r *TrashReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	}
 
 	return r.reconcileExpiry(ctx, pv, tv, ns, nsLoaded, "")
+}
+
+func originalClaimUID(pv *corev1.PersistentVolume) types.UID {
+	if uid := types.UID(pv.Annotations[trash.AnnotationClaimUID]); uid != "" {
+		return uid
+	}
+	return trash.AbandonedUID
+}
+
+func pvClaimRefNeedsRelock(pv *corev1.PersistentVolume) bool {
+	if pv.Spec.ClaimRef == nil {
+		return false
+	}
+	if pv.Spec.ClaimRef.UID == "" {
+		return true
+	}
+	if orig := types.UID(pv.Annotations[trash.AnnotationClaimUID]); orig != "" && pv.Spec.ClaimRef.UID != orig {
+		return true
+	}
+	return false
 }
 
 func (r *TrashReconciler) loadOrIntakePV(
@@ -395,14 +550,7 @@ func hasRealTrashedVolume(annotations map[string]string) bool {
 		return false
 	}
 	uid := annotations[trash.AnnotationTrashedVolumeUID]
-	return uid != "" && uid != string(trash.AbandonedUID)
-}
-
-func pvStorageBytes(pv *corev1.PersistentVolume) int64 {
-	if qty := pv.Spec.Capacity.Storage(); qty != nil && qty.Value() > 0 {
-		return qty.Value()
-	}
-	return 0
+	return uid != "" && uid != trash.AbandonedTrashedVolumeUID
 }
 
 func quotaExceeded(count int, totalBytes, incomingBytes int64, maxVolumes int, maxBytes int64) bool {
@@ -435,7 +583,7 @@ func (r *TrashReconciler) resolveNamespaceQuota(
 				"annotation", trash.AnnotationMaxTrashedVolumes,
 				"value", raw,
 				"error", err.Error())
-			r.recordWarning(ns, pv, eventReasonInvalidQuota, eventActionTrash,
+			recordEvent(r.Recorder, ns, pv, corev1.EventTypeWarning, eventReasonInvalidQuota, eventActionTrash,
 				"Invalid annotation %s=%q on Namespace; falling back to global limit",
 				trash.AnnotationMaxTrashedVolumes, raw)
 		} else if v > 0 && (maxVolumes == 0 || v < maxVolumes) {
@@ -452,7 +600,7 @@ func (r *TrashReconciler) resolveNamespaceQuota(
 				"annotation", trash.AnnotationMaxTrashedBytes,
 				"value", raw,
 				"error", err.Error())
-			r.recordWarning(ns, pv, eventReasonInvalidQuota, eventActionTrash,
+			recordEvent(r.Recorder, ns, pv, corev1.EventTypeWarning, eventReasonInvalidQuota, eventActionTrash,
 				"Invalid annotation %s=%q on Namespace; falling back to global limit",
 				trash.AnnotationMaxTrashedBytes, raw)
 		} else if b > 0 && (maxBytes == 0 || b < maxBytes) {
@@ -464,14 +612,24 @@ func (r *TrashReconciler) resolveNamespaceQuota(
 }
 
 type evictCandidate struct {
-	pv    *corev1.PersistentVolume
-	tv    *voltrashv1alpha1.TrashedVolume
-	bytes int64
+	pv      *corev1.PersistentVolume
+	tv      *voltrashv1alpha1.TrashedVolume
+	bytes   int64
+	expUnix int64
+	hasExp  bool
+	trUnix  int64
+	hasTr   bool
 }
 
-func compareOptionalTime(a time.Time, okA bool, b time.Time, okB bool) int {
+func compareOptionalUnix(a int64, okA bool, b int64, okB bool) int {
 	if okA && okB {
-		return a.Compare(b)
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
+		return 0
 	}
 	if okA != okB {
 		if okA {
@@ -483,29 +641,42 @@ func compareOptionalTime(a time.Time, okA bool, b time.Time, okB bool) int {
 }
 
 func compareEvictCandidates(a, b evictCandidate) int {
-	expA, okExpA := trash.ExpireAtFrom(a.pv.Annotations)
-	expB, okExpB := trash.ExpireAtFrom(b.pv.Annotations)
-	if cmp := compareOptionalTime(expA, okExpA, expB, okExpB); cmp != 0 {
+	if cmp := compareOptionalUnix(a.expUnix, a.hasExp, b.expUnix, b.hasExp); cmp != 0 {
 		return cmp
 	}
-	trA, okTrA := trash.TrashedAtFrom(a.pv.Annotations)
-	trB, okTrB := trash.TrashedAtFrom(b.pv.Annotations)
-	if cmp := compareOptionalTime(trA, okTrA, trB, okTrB); cmp != 0 {
+	if cmp := compareOptionalUnix(a.trUnix, a.hasTr, b.trUnix, b.hasTr); cmp != 0 {
 		return cmp
 	}
 	return strings.Compare(a.pv.Name, b.pv.Name)
 }
 
-func (r *TrashReconciler) collectEvictableCandidates(
+func (r *TrashReconciler) lookupTrashedVolumeWithFallback(ctx context.Context, pv *corev1.PersistentVolume) (*voltrashv1alpha1.TrashedVolume, error) {
+	tv, err := r.getTrashedVolume(ctx, r.Client, pv)
+	if err != nil {
+		return nil, err
+	}
+	if tv == nil && r.APIReader != nil {
+		return r.getTrashedVolume(ctx, r.APIReader, pv)
+	}
+	return tv, nil
+}
+
+// selectEvictionVictims sorts candidate PVs once using pre-parsed Unix timestamps
+// and checks TrashedVolume / APIReader restore guards lazily ONLY for the top-k
+// candidates needed to satisfy quota (O(k) instead of O(N_ns) API calls).
+func (r *TrashReconciler) selectEvictionVictims(
 	ctx context.Context,
-	items []corev1.PersistentVolume,
+	pvs []*corev1.PersistentVolume,
 	incomingName string,
 	ns *metav1.PartialObjectMetadata,
-) ([]evictCandidate, int64, error) {
-	candidates := make([]evictCandidate, 0, len(items))
-	var totalEvictableBytes int64
-	for i := range items {
-		candPV := &items[i]
+	currentCount int,
+	currentBytes, incomingBytes int64,
+	maxVolumes int,
+	maxBytes int64,
+) ([]evictCandidate, bool, error) {
+	ordered := make([]evictCandidate, 0, len(pvs))
+	var maxPossibleBytes int64
+	for _, candPV := range pvs {
 		if candPV.Name == incomingName ||
 			!candPV.DeletionTimestamp.IsZero() ||
 			!trash.IsManaged(candPV.Labels) ||
@@ -515,59 +686,82 @@ func (r *TrashReconciler) collectEvictableCandidates(
 			candPV.Spec.ClaimRef.UID == "" {
 			continue
 		}
-		var candTV *voltrashv1alpha1.TrashedVolume
-		if hasRealTrashedVolume(candPV.Annotations) {
-			tv, err := r.getTrashedVolume(ctx, r.Client, candPV)
+		b := trash.PVStorageBytes(candPV)
+		exp, okExp := trash.ExpireAtFrom(candPV.Annotations)
+		tr, okTr := trash.TrashedAtFrom(candPV.Annotations)
+		ordered = append(ordered, evictCandidate{
+			pv:      candPV,
+			bytes:   b,
+			expUnix: exp.Unix(),
+			hasExp:  okExp,
+			trUnix:  tr.Unix(),
+			hasTr:   okTr,
+		})
+		maxPossibleBytes = saturatingAddInt64(maxPossibleBytes, b)
+	}
+	// Fast fail before sorting or calling APIReader if even evicting all
+	// structurally eligible candidates cannot make room.
+	if quotaExceeded(currentCount-len(ordered), max(currentBytes-maxPossibleBytes, int64(0)), incomingBytes, maxVolumes, maxBytes) {
+		return nil, false, nil
+	}
+
+	slices.SortFunc(ordered, compareEvictCandidates)
+
+	var victims []evictCandidate
+	remCount := currentCount
+	remBytes := currentBytes
+	for i := range ordered {
+		if !quotaExceeded(remCount, remBytes, incomingBytes, maxVolumes, maxBytes) {
+			return victims, true, nil
+		}
+		cand := ordered[i]
+		if hasRealTrashedVolume(cand.pv.Annotations) {
+			tv, err := r.lookupTrashedVolumeWithFallback(ctx, cand.pv)
 			if err != nil {
-				return nil, 0, err
-			}
-			if tv == nil && r.APIReader != nil {
-				tv, err = r.getTrashedVolume(ctx, r.APIReader, candPV)
-				if err != nil {
-					return nil, 0, err
-				}
+				return nil, false, err
 			}
 			if tv != nil {
-				valid, _, _, err := r.validateRestoreTarget(ctx, candPV, tv, ns, true)
+				valid, _, _, err := r.validateRestoreTarget(ctx, cand.pv, tv, ns, true)
 				if err != nil {
-					return nil, 0, err
+					return nil, false, err
 				}
 				if valid {
 					if tv.Spec.Restore {
 						continue
 					}
-					candTV = tv
+					cand.tv = tv
 				}
 			}
 		}
-		b := pvStorageBytes(candPV)
-		candidates = append(candidates, evictCandidate{pv: candPV, tv: candTV, bytes: b})
-		totalEvictableBytes += b
+		victims = append(victims, cand)
+		remCount--
+		remBytes -= cand.bytes
+		if remBytes < 0 {
+			remBytes = 0
+		}
 	}
-	slices.SortFunc(candidates, compareEvictCandidates)
-	return candidates, totalEvictableBytes, nil
+	if !quotaExceeded(remCount, remBytes, incomingBytes, maxVolumes, maxBytes) {
+		return victims, true, nil
+	}
+	return nil, false, nil
 }
 
 func reclaimPVPatch(reclaimPolicy corev1.PersistentVolumeReclaimPolicy) pvMergePatch {
 	return pvMergePatch{
-		Metadata: pvMergeMetadata{
-			Labels: map[string]*string{
-				trash.LabelManaged: nil,
-				trash.LabelTrash:   nil,
-			},
-			Annotations: map[string]*string{
-				trash.AnnotationOriginalReclaimPolicy: nil,
-				trash.AnnotationTrashedAt:             nil,
-				trash.AnnotationExpireAt:              nil,
-				trash.AnnotationTrashedVolume:         nil,
-				trash.AnnotationTrashedVolumeUID:      nil,
-				trash.AnnotationClaimUID:              nil,
-				trash.AnnotationNamespaceUID:          nil,
-			},
+		labels: []kvPatch{
+			kvDelete(trash.LabelManaged),
+			kvDelete(trash.LabelTrash),
 		},
-		Spec: &pvMergeSpec{
-			PersistentVolumeReclaimPolicy: new(reclaimPolicy),
+		annotations: []kvPatch{
+			kvDelete(trash.AnnotationOriginalReclaimPolicy),
+			kvDelete(trash.AnnotationTrashedAt),
+			kvDelete(trash.AnnotationExpireAt),
+			kvDelete(trash.AnnotationTrashedVolume),
+			kvDelete(trash.AnnotationTrashedVolumeUID),
+			kvDelete(trash.AnnotationClaimUID),
+			kvDelete(trash.AnnotationNamespaceUID),
 		},
+		reclaimPolicy: reclaimPolicy,
 	}
 }
 
@@ -585,6 +779,9 @@ func (r *TrashReconciler) skipIntakeOnQuotaExceeded(
 	if err != nil {
 		return err
 	}
+	if r.quotaTracker.attached.Load() {
+		r.quotaTracker.recordRemoved(pv.Name)
+	}
 
 	metrics.RecordOperation(metrics.OpQuota, metrics.ResultExceeded)
 	regarding := client.Object(updatedPV)
@@ -593,7 +790,7 @@ func (r *TrashReconciler) skipIntakeOnQuotaExceeded(
 		regarding = ns
 		related = updatedPV
 	}
-	r.recordWarning(regarding, related, eventReasonTrashQuotaExceeded, eventActionTrash,
+	recordEvent(r.Recorder, regarding, related, corev1.EventTypeWarning, eventReasonTrashQuotaExceeded, eventActionTrash,
 		"Skipped trash intake for PersistentVolume %s because namespace %s quota would be exceeded (volumes=%d/%d, bytes=%d/%d); restored reclaim policy %s",
 		pv.Name, pv.Spec.ClaimRef.Namespace, currentCount, maxVolumes, currentBytes, maxBytes, reclaimPolicy)
 	logf.FromContext(ctx).Info("Skipped trash intake for PersistentVolume due to namespace quota",
@@ -611,32 +808,42 @@ func (r *TrashReconciler) enforceNamespaceQuota(
 	ctx context.Context,
 	pv *corev1.PersistentVolume,
 	ns *metav1.PartialObjectMetadata,
+	maxVolumes int,
+	maxBytes int64,
 ) (bool, error) {
-	maxVolumes, maxBytes := r.resolveNamespaceQuota(ctx, pv, ns)
 	if maxVolumes == 0 && maxBytes == 0 {
 		return false, nil
 	}
 
 	nsName := pv.Spec.ClaimRef.Namespace
-	list := &corev1.PersistentVolumeList{}
-	if err := r.List(ctx, list, client.MatchingFields{IndexPVByTrashedNamespace: nsName}); err != nil {
-		return false, err
-	}
+	incomingBytes := trash.PVStorageBytes(pv)
 
 	var currentCount int
 	var currentBytes int64
-	for i := range list.Items {
-		item := &list.Items[i]
-		if item.Name == pv.Name || !item.DeletionTimestamp.IsZero() || !trash.IsManaged(item.Labels) || !trash.IsTrashed(item.Labels) {
-			continue
-		}
-		currentCount++
-		currentBytes += pvStorageBytes(item)
-	}
+	var nsPVs []*corev1.PersistentVolume
 
-	incomingBytes := pvStorageBytes(pv)
-	if !quotaExceeded(currentCount, currentBytes, incomingBytes, maxVolumes, maxBytes) {
-		return false, nil
+	if r.quotaTracker.attached.Load() {
+		// O(1) incremental lookup: avoids copying N_ns PV structs when quota fits.
+		currentCount, currentBytes = r.quotaTracker.usageExcluding(nsName, pv.Name)
+		if !quotaExceeded(currentCount, currentBytes, incomingBytes, maxVolumes, maxBytes) {
+			return false, nil
+		}
+	} else {
+		var err error
+		nsPVs, err = lookupPVsByIndex(ctx, r.pvIndexer, r.Client, IndexPVByTrashedNamespace, nsName)
+		if err != nil {
+			return false, err
+		}
+		for _, item := range nsPVs {
+			if item.Name == pv.Name || !item.DeletionTimestamp.IsZero() || !trash.IsManaged(item.Labels) || !trash.IsTrashed(item.Labels) {
+				continue
+			}
+			currentCount++
+			currentBytes = saturatingAddInt64(currentBytes, trash.PVStorageBytes(item))
+		}
+		if !quotaExceeded(currentCount, currentBytes, incomingBytes, maxVolumes, maxBytes) {
+			return false, nil
+		}
 	}
 
 	policy := r.QuotaExceededPolicy
@@ -644,20 +851,34 @@ func (r *TrashReconciler) enforceNamespaceQuota(
 		policy = trash.QuotaPolicySkip
 	}
 	if policy == trash.QuotaPolicyEvictOldest && !quotaExceeded(0, 0, incomingBytes, maxVolumes, maxBytes) {
-		candidates, evictableBytes, err := r.collectEvictableCandidates(ctx, list.Items, pv.Name, ns)
+		if nsPVs == nil {
+			var err error
+			nsPVs, err = lookupPVsByIndex(ctx, r.pvIndexer, r.Client, IndexPVByTrashedNamespace, nsName)
+			if err != nil {
+				return false, err
+			}
+			if r.quotaTracker.attached.Load() {
+				indexedCount := 0
+				for _, item := range nsPVs {
+					if item.Name != pv.Name && item.DeletionTimestamp.IsZero() && trash.IsManaged(item.Labels) && trash.IsTrashed(item.Labels) {
+						indexedCount++
+					}
+				}
+				if indexedCount < currentCount {
+					return false, apierrors.NewConflict(schema.GroupResource{Resource: "persistentvolumes"}, pv.Name,
+						fmt.Errorf("trashed PV cache for namespace %s lagging behind quota tracker (%d < %d)", nsName, indexedCount, currentCount))
+				}
+			}
+		}
+		victims, ok, err := r.selectEvictionVictims(ctx, nsPVs, pv.Name, ns, currentCount, currentBytes, incomingBytes, maxVolumes, maxBytes)
 		if err != nil {
 			return false, err
 		}
-		if !quotaExceeded(currentCount-len(candidates), currentBytes-evictableBytes, incomingBytes, maxVolumes, maxBytes) {
-			for _, cand := range candidates {
-				if !quotaExceeded(currentCount, currentBytes, incomingBytes, maxVolumes, maxBytes) {
-					break
-				}
+		if ok {
+			for _, cand := range victims {
 				if err := r.reclaimPVWithResult(ctx, cand.pv, cand.tv, eventReasonTrashQuotaEvicted, eventActionQuotaEvict, metrics.OpQuota, metrics.ResultEvicted); err != nil {
 					return false, err
 				}
-				currentCount--
-				currentBytes -= cand.bytes
 			}
 			return false, nil
 		}
@@ -676,7 +897,7 @@ func (r *TrashReconciler) intakeAndEnsureView(
 	pv *corev1.PersistentVolume,
 ) (*corev1.PersistentVolume, *voltrashv1alpha1.TrashedVolume, *metav1.PartialObjectMetadata, bool, error) {
 	log := logf.FromContext(ctx)
-	now := r.now().UTC()
+	now := r.now().UTC().Truncate(time.Second)
 
 	ns, err := getNamespaceMeta(ctx, r.Client, pv.Spec.ClaimRef.Namespace)
 	if err != nil {
@@ -687,12 +908,17 @@ func (r *TrashReconciler) intakeAndEnsureView(
 	needsView := pv.Annotations[trash.AnnotationTrashedVolume] == ""
 
 	if needsIntake {
-		reclaimed, err := r.enforceNamespaceQuota(ctx, pv, ns)
-		if err != nil {
-			return nil, nil, nil, false, err
-		}
-		if reclaimed {
-			return pv, nil, ns, true, nil
+		maxVolumes, maxBytes := r.resolveNamespaceQuota(ctx, pv, ns)
+		if maxVolumes > 0 || maxBytes > 0 {
+			unlock := r.lockNamespace(pv.Spec.ClaimRef.Namespace)
+			defer unlock()
+			reclaimed, err := r.enforceNamespaceQuota(ctx, pv, ns, maxVolumes, maxBytes)
+			if err != nil {
+				return nil, nil, nil, false, err
+			}
+			if reclaimed {
+				return pv, nil, ns, true, nil
+			}
 		}
 	}
 
@@ -709,40 +935,40 @@ func (r *TrashReconciler) intakeAndEnsureView(
 		expireAt = now.Add(retention)
 	}
 
-	patch := pvMergePatch{
-		Metadata: pvMergeMetadata{
-			Annotations: make(map[string]*string, 5),
-		},
-	}
+	var patch pvMergePatch
 	if needsIntake {
-		patch.Metadata.Labels = map[string]*string{
-			trash.LabelTrash: new(trash.ValueTrue),
-		}
+		patch.labels = []kvPatch{kvSet(trash.LabelTrash, trash.ValueTrue)}
 		if !hasTrashedAt {
-			patch.Metadata.Annotations[trash.AnnotationTrashedAt] = new(trashedAt.UTC().Format(time.RFC3339))
+			patch.annotations = append(patch.annotations, kvSet(trash.AnnotationTrashedAt, trash.FormatTime(trashedAt)))
 		}
-		patch.Metadata.Annotations[trash.AnnotationExpireAt] = new(expireAt.UTC().Format(time.RFC3339))
+		patch.annotations = append(patch.annotations, kvSet(trash.AnnotationExpireAt, trash.FormatTime(expireAt)))
 		if pv.Spec.ClaimRef.UID != "" {
-			patch.Metadata.Annotations[trash.AnnotationClaimUID] = new(string(pv.Spec.ClaimRef.UID))
+			patch.annotations = append(patch.annotations, kvSet(trash.AnnotationClaimUID, string(pv.Spec.ClaimRef.UID)))
 		}
 	}
 
 	var tv *voltrashv1alpha1.TrashedVolume
+	var tvCreated bool
 	if needsView {
 		var tvName, tvUID string
-		tv, tvName, tvUID, err = r.ensureViewObject(ctx, pv, ns, trashedAt, expireAt)
+		tv, tvName, tvUID, tvCreated, err = r.ensureViewObject(ctx, pv, ns, trashedAt, expireAt)
 		if err != nil {
 			return nil, nil, nil, false, err
 		}
-		patch.Metadata.Annotations[trash.AnnotationTrashedVolume] = new(tvName)
-		patch.Metadata.Annotations[trash.AnnotationTrashedVolumeUID] = new(tvUID)
+		patch.annotations = append(patch.annotations,
+			kvSet(trash.AnnotationTrashedVolume, tvName),
+			kvSet(trash.AnnotationTrashedVolumeUID, tvUID),
+		)
 	}
 
-	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, patch)
+	updatedPV, err := r.patchIntakePV(ctx, pv, patch, tvCreated)
 	if err != nil {
 		return nil, nil, nil, false, err
 	}
 	if needsIntake {
+		if r.quotaTracker.attached.Load() {
+			r.quotaTracker.recordTrashed(pv.Name, pv.Spec.ClaimRef.Namespace, trash.PVStorageBytes(pv))
+		}
 		metrics.RecordOperation(metrics.OpTrash, metrics.ResultSuccess)
 		regarding := client.Object(updatedPV)
 		var related client.Object
@@ -750,15 +976,50 @@ func (r *TrashReconciler) intakeAndEnsureView(
 			regarding = tv
 			related = updatedPV
 		}
-		r.recordNormal(regarding, related, eventReasonTrashed, eventActionTrash,
-			"Moved PersistentVolume %s into trash until %s", pv.Name, expireAt.UTC().Format(time.RFC3339))
+		recordEvent(r.Recorder, regarding, related, corev1.EventTypeNormal, eventReasonTrashed, eventActionTrash,
+			"Moved PersistentVolume %s into trash until %s", pv.Name, trash.FormatTime(expireAt))
 		log.Info("Moved Released PersistentVolume into trash",
 			"name", pv.Name,
 			"namespace", pv.Spec.ClaimRef.Namespace,
 			"claim", pv.Spec.ClaimRef.Name,
-			"expireAt", expireAt.UTC().Format(time.RFC3339))
+			"expireAt", trash.FormatTime(expireAt))
 	}
 	return updatedPV, tv, ns, false, nil
+}
+
+// patchIntakePV applies the intake patch to pv. If a TrashedVolume was freshly
+// created in this reconcile and the PV patch hits 409 Conflict, it re-fetches
+// the live PV and retries in-place while still holding tv.UID so a concurrent
+// tenant restore=true patch on the freshly created TV can never cause retry to
+// hit AlreadyExists and brick the PV with AbandonedUID.
+func (r *TrashReconciler) patchIntakePV(
+	ctx context.Context,
+	pv *corev1.PersistentVolume,
+	patch pvMergePatch,
+	tvCreated bool,
+) (*corev1.PersistentVolume, error) {
+	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, patch)
+	if err == nil || !tvCreated || !apierrors.IsConflict(err) {
+		return updatedPV, err
+	}
+	reader := apiReaderOrClient(r.APIReader, r.Client)
+	for range freshTVPatchAttempts {
+		fresh := &corev1.PersistentVolume{}
+		if getErr := reader.Get(ctx, types.NamespacedName{Name: pv.Name}, fresh); getErr != nil {
+			return nil, getErr
+		}
+		if !fresh.DeletionTimestamp.IsZero() || !trash.IsManaged(fresh.Labels) || fresh.Status.Phase != corev1.VolumeReleased {
+			return fresh, err
+		}
+		if fresh.Annotations[trash.AnnotationTrashedVolume] != "" {
+			return fresh, nil
+		}
+		updatedPV, err = patchPVMerge(ctx, r.Client, fresh.Name, fresh.ResourceVersion, patch)
+		if err == nil || !apierrors.IsConflict(err) {
+			return updatedPV, err
+		}
+	}
+	return nil, err
 }
 
 func (r *TrashReconciler) ensureViewObject(
@@ -766,59 +1027,56 @@ func (r *TrashReconciler) ensureViewObject(
 	pv *corev1.PersistentVolume,
 	ns *metav1.PartialObjectMetadata,
 	trashedAt, expireAt time.Time,
-) (*voltrashv1alpha1.TrashedVolume, string, string, error) {
+) (*voltrashv1alpha1.TrashedVolume, string, string, bool, error) {
 	log := logf.FromContext(ctx)
 	tvName := trash.TrashedVolumeName(pv.Spec.ClaimRef.Name, pv.Spec.ClaimRef.UID)
 
 	// Only the namespace incarnation the claim lived in gets a view: a missing,
 	// terminating, or recreated namespace (different UID) never gets one.
 	if ns == nil {
-		return nil, tvName, string(trash.AbandonedUID), nil
+		return nil, tvName, trash.AbandonedTrashedVolumeUID, false, nil
 	}
 	if !ns.DeletionTimestamp.IsZero() {
 		log.Info("Skipped TrashedVolume for PersistentVolume in terminating namespace",
 			"name", tvName, "namespace", ns.Name, "volume", pv.Name)
-		return nil, tvName, string(trash.AbandonedUID), nil
+		return nil, tvName, trash.AbandonedTrashedVolumeUID, false, nil
 	}
 	if ns.UID == "" || string(ns.UID) != pv.Annotations[trash.AnnotationNamespaceUID] {
 		log.Info("Skipped TrashedVolume for PersistentVolume from another namespace incarnation",
 			"name", tvName, "namespace", ns.Name, "volume", pv.Name)
-		return nil, tvName, string(trash.AbandonedUID), nil
+		return nil, tvName, trash.AbandonedTrashedVolumeUID, false, nil
 	}
 
 	candidate := buildTrashedVolume(pv, tvName, trashedAt, expireAt)
 	createErr := r.Create(ctx, candidate)
 	if createErr == nil {
 		log.Info("Created TrashedVolume for PersistentVolume", "name", tvName, "namespace", candidate.Namespace, "volume", pv.Name)
-		return candidate, tvName, string(candidate.UID), nil
+		return candidate, tvName, string(candidate.UID), true, nil
 	}
 	if apierrors.IsAlreadyExists(createErr) {
-		existing, getErr := r.getTrashedVolumeByName(ctx, r.Client, pv.Spec.ClaimRef.Namespace, tvName)
+		// Always read via APIReader (when available) so isAuthenticView inspects
+		// full unstripped fields (Capacity, AccessModes, VolumeMode, Finalizers,
+		// RestoreLabels, RestoreAnnotations).
+		existing, getErr := r.getTrashedVolumeByName(ctx, apiReaderOrClient(r.APIReader, r.Client), pv.Spec.ClaimRef.Namespace, tvName)
 		if getErr != nil {
-			return nil, "", "", getErr
-		}
-		if existing == nil && r.APIReader != nil {
-			existing, getErr = r.getTrashedVolumeByName(ctx, r.APIReader, pv.Spec.ClaimRef.Namespace, tvName)
-			if getErr != nil {
-				return nil, "", "", getErr
-			}
+			return nil, "", "", false, getErr
 		}
 		if existing == nil {
-			return nil, "", "", createErr
+			return nil, "", "", false, createErr
 		}
-		if isAuthenticView(existing, pv) {
-			return existing, tvName, string(existing.UID), nil
+		if isAuthenticView(existing, pv, trashedAt, expireAt) {
+			return existing, tvName, string(existing.UID), false, nil
 		}
 		metrics.RecordOperation(metrics.OpRestore, metrics.ResultInvalid)
-		r.recordWarning(existing, pv, eventReasonRestoreInvalid, eventActionRestore,
+		recordEvent(r.Recorder, existing, pv, corev1.EventTypeWarning, eventReasonRestoreInvalid, eventActionRestore,
 			"Rejected pre-existing conflicting TrashedVolume %s for PersistentVolume %s", tvName, pv.Name)
 		log.Info("Blocked conflicting pre-existing TrashedVolume", "name", tvName, "namespace", existing.Namespace, "volume", pv.Name)
-		return nil, tvName, string(trash.AbandonedUID), nil
+		return nil, tvName, trash.AbandonedTrashedVolumeUID, false, nil
 	}
 	if apierrors.IsNotFound(createErr) || apierrors.IsForbidden(createErr) {
-		return nil, tvName, string(trash.AbandonedUID), nil
+		return nil, tvName, trash.AbandonedTrashedVolumeUID, false, nil
 	}
-	return nil, "", "", createErr
+	return nil, "", "", false, createErr
 }
 
 func volumeModeMatches(tvMode corev1.PersistentVolumeMode, pvMode *corev1.PersistentVolumeMode) bool {
@@ -828,20 +1086,41 @@ func volumeModeMatches(tvMode corev1.PersistentVolumeMode, pvMode *corev1.Persis
 	return tvMode == *pvMode
 }
 
-func isAuthenticView(tv *voltrashv1alpha1.TrashedVolume, pv *corev1.PersistentVolume) bool {
-	return tv.DeletionTimestamp.IsZero() &&
-		!tv.Spec.Restore &&
-		!tv.Spec.Purge &&
-		tv.Spec.ExtendUntil == nil &&
-		tv.Spec.RestoreClaimName == "" &&
-		len(tv.Spec.RestoreLabels) == 0 &&
-		len(tv.Spec.RestoreAnnotations) == 0 &&
-		tv.Spec.VolumeName == pv.Name &&
-		tv.Spec.ClaimName == pv.Spec.ClaimRef.Name &&
-		tv.Spec.StorageClassName == pv.Spec.StorageClassName &&
-		tv.Spec.Capacity.Equal(pv.Spec.Capacity[corev1.ResourceStorage]) &&
-		slices.Equal(tv.Spec.AccessModes, pv.Spec.AccessModes) &&
-		volumeModeMatches(tv.Spec.VolumeMode, pv.Spec.VolumeMode)
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+func isAuthenticView(tv *voltrashv1alpha1.TrashedVolume, pv *corev1.PersistentVolume, expectedTrashedAt, expectedExpireAt time.Time) bool {
+	if !tv.DeletionTimestamp.IsZero() ||
+		len(tv.Finalizers) > 0 ||
+		tv.Spec.Restore ||
+		tv.Spec.Purge ||
+		tv.Spec.ExtendUntil != nil ||
+		tv.Spec.RestoreClaimName != "" ||
+		len(tv.Spec.RestoreLabels) > 0 ||
+		len(tv.Spec.RestoreAnnotations) > 0 ||
+		tv.Spec.VolumeName != pv.Name ||
+		tv.Spec.ClaimName != pv.Spec.ClaimRef.Name ||
+		tv.Spec.StorageClassName != pv.Spec.StorageClassName ||
+		!tv.Spec.Capacity.Equal(pv.Spec.Capacity[corev1.ResourceStorage]) ||
+		!slices.Equal(tv.Spec.AccessModes, pv.Spec.AccessModes) ||
+		!volumeModeMatches(tv.Spec.VolumeMode, pv.Spec.VolumeMode) {
+		return false
+	}
+	if !expectedTrashedAt.IsZero() {
+		if tv.Spec.TrashedAt.IsZero() || absDuration(tv.Spec.TrashedAt.Sub(expectedTrashedAt)) > authenticTimeSkew {
+			return false
+		}
+	}
+	if !expectedExpireAt.IsZero() {
+		if tv.Spec.ExpireAt.IsZero() || absDuration(tv.Spec.ExpireAt.Sub(expectedExpireAt)) > authenticTimeSkew {
+			return false
+		}
+	}
+	return true
 }
 
 func buildTrashedVolume(pv *corev1.PersistentVolume, tvName string, trashedAt, expireAt time.Time) *voltrashv1alpha1.TrashedVolume {
@@ -851,8 +1130,8 @@ func buildTrashedVolume(pv *corev1.PersistentVolume, tvName string, trashedAt, e
 		Capacity:         pv.Spec.Capacity[corev1.ResourceStorage].DeepCopy(),
 		StorageClassName: pv.Spec.StorageClassName,
 		AccessModes:      slices.Clone(pv.Spec.AccessModes),
-		TrashedAt:        metav1.NewTime(trashedAt.UTC()),
-		ExpireAt:         metav1.NewTime(expireAt.UTC()),
+		TrashedAt:        metav1.NewTime(trashedAt.UTC().Truncate(time.Second)),
+		ExpireAt:         metav1.NewTime(expireAt.UTC().Truncate(time.Second)),
 		Restore:          false,
 	}
 	if pv.Spec.VolumeMode != nil {
@@ -860,14 +1139,14 @@ func buildTrashedVolume(pv *corev1.PersistentVolume, tvName string, trashedAt, e
 	}
 
 	tvLabels := make(map[string]string, 3)
-	if sc := pv.Spec.StorageClassName; sc != "" && len(validation.IsValidLabelValue(sc)) == 0 {
+	if sc, ok := trash.LabelValue(pv.Spec.StorageClassName); ok {
 		tvLabels[trash.LabelStorageClass] = sc
 	}
-	if claim := pv.Spec.ClaimRef.Name; claim != "" && len(validation.IsValidLabelValue(claim)) == 0 {
+	if claim, ok := trash.LabelValue(pv.Spec.ClaimRef.Name); ok {
 		tvLabels[trash.LabelClaim] = claim
 	}
-	if pv.Name != "" && len(validation.IsValidLabelValue(pv.Name)) == 0 {
-		tvLabels[trash.LabelVolume] = pv.Name
+	if vol, ok := trash.LabelValue(pv.Name); ok {
+		tvLabels[trash.LabelVolume] = vol
 	}
 	if len(tvLabels) == 0 {
 		tvLabels = nil
@@ -903,8 +1182,9 @@ func (r *TrashReconciler) getTrashedVolumeByName(ctx context.Context, reader cli
 }
 
 // validateTrashedVolume verifies ownership of tv for pv. When invalid/unowned,
-// it emits RestoreInvalid if restore was requested and returns nil so the caller
-// can proceed to releaseAbandonedRestore or reconcileExpiry without deleting tv.
+// it emits RestoreInvalid/PurgeInvalid/ExtendRejected feedback once (without
+// spamming on repeated generation bumps) and returns nil so the caller can
+// proceed to releaseAbandonedRestore or reconcileExpiry without deleting tv.
 func (r *TrashReconciler) validateTrashedVolume(
 	ctx context.Context,
 	pv *corev1.PersistentVolume,
@@ -922,7 +1202,7 @@ func (r *TrashReconciler) validateTrashedVolume(
 	if valid {
 		return tv, ns, nsLoaded, nil
 	}
-	if tv.Spec.Restore || tv.Spec.Purge {
+	if tv.Spec.Restore || tv.Spec.Purge || tv.Spec.ExtendUntil != nil {
 		reason := eventReasonRestoreInvalid
 		action := eventActionRestore
 		op := metrics.OpRestore
@@ -930,22 +1210,31 @@ func (r *TrashReconciler) validateTrashedVolume(
 			reason = eventReasonPurgeInvalid
 			action = eventActionPurge
 			op = metrics.OpPurge
+		} else if !tv.Spec.Restore && !tv.Spec.Purge && tv.Spec.ExtendUntil != nil {
+			reason = eventReasonRestoreInvalid
+			action = eventActionExtend
+			op = metrics.OpExtend
 		}
 		msg := fmt.Sprintf("TrashedVolume does not match PersistentVolume %s", pv.Name)
-		if tv.Status.Phase != voltrashv1alpha1.TrashedVolumePhaseRestoreInvalid || tv.Status.ObservedGeneration != tv.Generation {
+		alreadyReported := tv.Status.Phase == voltrashv1alpha1.TrashedVolumePhaseRestoreInvalid
+		if !alreadyReported {
 			metrics.RecordOperation(op, metrics.ResultInvalid)
-			r.recordWarning(tv, pv, reason, action, "%s", msg)
+			recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, reason, action, "%s", msg)
 			logf.FromContext(ctx).Info("Rejected action for invalid TrashedVolume",
 				"name", tv.Name, "namespace", tv.Namespace, "volume", pv.Name, "action", action)
 		}
 		// Best-effort status feedback on unowned TV; never block PV lifecycle on error.
-		_ = r.syncStatus(ctx, tv, desiredStatus{
-			phase:        voltrashv1alpha1.TrashedVolumePhaseRestoreInvalid,
-			message:      msg,
-			readyStatus:  metav1.ConditionFalse,
-			readyReason:  reason,
-			readyMessage: msg,
-		})
+		// Only write status once per phase transition (or when ObservedGeneration is unset)
+		// to prevent attacker generation-bump amplification.
+		if !alreadyReported || tv.Status.ObservedGeneration == 0 {
+			_ = r.syncStatus(ctx, tv, desiredStatus{
+				phase:        voltrashv1alpha1.TrashedVolumePhaseRestoreInvalid,
+				message:      msg,
+				readyStatus:  metav1.ConditionFalse,
+				readyReason:  reason,
+				readyMessage: msg,
+			})
+		}
 	}
 	return nil, ns, nsLoaded, nil
 }
@@ -970,7 +1259,7 @@ func (r *TrashReconciler) validateRestoreTarget(
 		return false, ns, nsLoaded, nil
 	}
 	expectedUID := pv.Annotations[trash.AnnotationTrashedVolumeUID]
-	if expectedUID == "" || expectedUID == string(trash.AbandonedUID) || string(tv.UID) != expectedUID {
+	if expectedUID == "" || expectedUID == trash.AbandonedTrashedVolumeUID || string(tv.UID) != expectedUID {
 		return false, ns, nsLoaded, nil
 	}
 	if !nsLoaded {
@@ -987,20 +1276,107 @@ func (r *TrashReconciler) validateRestoreTarget(
 	return true, ns, nsLoaded, nil
 }
 
-func (r *TrashReconciler) reconcileRestore(ctx context.Context, pv *corev1.PersistentVolume, tv *voltrashv1alpha1.TrashedVolume) (ctrl.Result, error) {
-	valid, _, _, err := r.validateRestoreTarget(ctx, pv, tv, nil, false)
-	if err != nil {
+func (r *TrashReconciler) cleanupStaleAttemptOnConflict(
+	ctx context.Context,
+	reader client.Reader,
+	pv *corev1.PersistentVolume,
+	tv *voltrashv1alpha1.TrashedVolume,
+	target string,
+) (bool, error) {
+	if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Name == "" || pv.Spec.ClaimRef.Name == target {
+		return false, nil
+	}
+	hasBoundOther, err := r.deleteStaleRestoredClaim(ctx, reader, pv, tv, pv.Spec.ClaimRef.Name, target)
+	if err != nil || hasBoundOther {
+		return hasBoundOther, err
+	}
+	if pvClaimRefNeedsRelock(pv) {
+		if _, err := r.releaseAbandonedRestore(ctx, pv); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+func (r *TrashReconciler) postponeRestoreConflict(
+	ctx context.Context,
+	pv *corev1.PersistentVolume,
+	tv *voltrashv1alpha1.TrashedVolume,
+	target string,
+	expirePtr *time.Time,
+	msg, logMsg string,
+	extraKV ...any,
+) (ctrl.Result, error) {
+	alreadyConflicted := tv.Status.Phase == voltrashv1alpha1.TrashedVolumePhaseRestoreConflict &&
+		tv.Status.RestoreClaimName == target
+	delay, first := r.recordConflict(pv.Name, target, alreadyConflicted)
+	if first {
+		metrics.RecordOperation(metrics.OpRestore, metrics.ResultConflict)
+		recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonRestoreConflict, eventActionRestore, "%s", msg)
+		kvs := append([]any{"name", tv.Name, "namespace", tv.Namespace, "target", target}, extraKV...)
+		logf.FromContext(ctx).Info(logMsg, kvs...)
+	}
+	if err := r.syncStatus(ctx, tv, desiredStatus{
+		phase:            voltrashv1alpha1.TrashedVolumePhaseRestoreConflict,
+		expireAt:         expirePtr,
+		restoreClaimName: target,
+		message:          msg,
+		readyStatus:      metav1.ConditionFalse,
+		readyReason:      eventReasonRestoreConflict,
+		readyMessage:     msg,
+	}); err != nil {
 		return ctrl.Result{}, err
 	}
-	if !valid {
-		msg := fmt.Sprintf("TrashedVolume does not match PersistentVolume %s", pv.Name)
-		metrics.RecordOperation(metrics.OpRestore, metrics.ResultInvalid)
-		r.recordWarning(tv, pv, eventReasonRestoreInvalid, eventActionRestore, "%s", msg)
-		logf.FromContext(ctx).Info("Rejected restoration for invalid TrashedVolume",
-			"name", tv.Name, "namespace", tv.Namespace, "volume", pv.Name)
-		return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: delay}, nil
+}
+
+func (r *TrashReconciler) createRestoredClaim(
+	ctx context.Context,
+	pv *corev1.PersistentVolume,
+	tv *voltrashv1alpha1.TrashedVolume,
+	target string,
+	expirePtr *time.Time,
+) (types.UID, ctrl.Result, bool, error) {
+	liveTV := tv
+	if r.APIReader != nil {
+		fetched, err := r.getTrashedVolumeByName(ctx, r.APIReader, tv.Namespace, tv.Name)
+		if err != nil {
+			return "", ctrl.Result{}, true, err
+		}
+		if fetched == nil || fetched.UID != tv.UID {
+			return "", ctrl.Result{}, true, nil
+		}
+		liveTV = fetched
 	}
-	return r.executeRestore(ctx, pv, tv)
+	if err := trash.ValidateRestoreLabels(liveTV.Spec.RestoreLabels); err != nil {
+		return "", ctrl.Result{}, true, r.failRestoreInvalid(ctx, pv, liveTV, target, expirePtr, err.Error())
+	}
+	if err := trash.ValidateRestoreAnnotations(liveTV.Spec.RestoreAnnotations); err != nil {
+		return "", ctrl.Result{}, true, r.failRestoreInvalid(ctx, pv, liveTV, target, expirePtr, err.Error())
+	}
+
+	pvc := buildRestoredPVC(pv, liveTV, target)
+	if err := r.Create(ctx, pvc); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return "", ctrl.Result{RequeueAfter: 100 * time.Millisecond}, true, nil
+		}
+		if apierrors.IsInvalid(err) {
+			return "", ctrl.Result{}, true, r.failRestoreInvalid(ctx, pv, liveTV, target, expirePtr,
+				fmt.Sprintf("Failed to create restored PersistentVolumeClaim %s: %v", target, err))
+		}
+		if apierrors.IsForbidden(err) {
+			msg := fmt.Sprintf("Failed to create restored PersistentVolumeClaim %s: %v", target, err)
+			res, syncErr := r.postponeRestoreConflict(ctx, pv, liveTV, target, expirePtr, msg,
+				"Postponed restoring TrashedVolume because PVC creation was forbidden", "error", err.Error())
+			return "", res, true, syncErr
+		}
+		return "", ctrl.Result{}, true, err
+	}
+	metrics.RecordOperation(metrics.OpRestore, metrics.ResultStarted)
+	recordEvent(r.Recorder, tv, pv, corev1.EventTypeNormal, eventReasonRestoring, eventActionRestore,
+		"Created restored PersistentVolumeClaim %s for PersistentVolume %s", target, pv.Name)
+	logf.FromContext(ctx).Info("Created restored PersistentVolumeClaim", "name", target, "namespace", tv.Namespace, "volume", pv.Name)
+	return pvc.UID, ctrl.Result{}, false, nil
 }
 
 func (r *TrashReconciler) executeRestore(ctx context.Context, pv *corev1.PersistentVolume, tv *voltrashv1alpha1.TrashedVolume) (ctrl.Result, error) {
@@ -1019,43 +1395,21 @@ func (r *TrashReconciler) executeRestore(ctx context.Context, pv *corev1.Persist
 	var restoredUID types.UID
 	if pvcExists {
 		isOurClaim := existing.Annotations[trash.AnnotationRestoredFrom] == tv.Name && existing.Spec.VolumeName == pv.Name
-		if !isOurClaim || existing.Status.Phase == corev1.ClaimLost {
-			delay, first := r.recordConflict(pv.Name, target)
+		if !isOurClaim || existing.Status.Phase == corev1.ClaimLost || !existing.DeletionTimestamp.IsZero() {
+			hasBoundOther, err := r.cleanupStaleAttemptOnConflict(ctx, reader, pv, tv, target)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if hasBoundOther {
+				return ctrl.Result{RequeueAfter: 200 * time.Millisecond}, nil
+			}
 			msg := fmt.Sprintf("PersistentVolumeClaim %s already exists; set spec.restoreClaimName or delete the existing claim", target)
-			if first {
-				metrics.RecordOperation(metrics.OpRestore, metrics.ResultConflict)
-				r.recordWarning(tv, pv, eventReasonRestoreConflict, eventActionRestore, "%s", msg)
-				log.Info("Postponed restoring TrashedVolume due to PersistentVolumeClaim name conflict",
-					"name", tv.Name, "namespace", tv.Namespace, "target", target)
+			logMsg := "Postponed restoring TrashedVolume due to PersistentVolumeClaim name conflict"
+			if isOurClaim && existing.Status.Phase != corev1.ClaimLost && !existing.DeletionTimestamp.IsZero() {
+				msg = fmt.Sprintf("Waiting for terminating PersistentVolumeClaim %s to finish deletion", target)
+				logMsg = "Postponed restoring TrashedVolume while target PersistentVolumeClaim is terminating"
 			}
-			if err := r.syncStatus(ctx, tv, desiredStatus{
-				phase:            voltrashv1alpha1.TrashedVolumePhaseRestoreConflict,
-				expireAt:         expirePtr,
-				restoreClaimName: target,
-				message:          msg,
-				readyStatus:      metav1.ConditionFalse,
-				readyReason:      eventReasonRestoreConflict,
-				readyMessage:     msg,
-			}); err != nil {
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{RequeueAfter: delay}, nil
-		}
-		if !existing.DeletionTimestamp.IsZero() {
-			delay, _ := r.recordConflict(pv.Name, target)
-			msg := fmt.Sprintf("Waiting for terminating PersistentVolumeClaim %s to finish deletion", target)
-			if err := r.syncStatus(ctx, tv, desiredStatus{
-				phase:            voltrashv1alpha1.TrashedVolumePhaseRestoreConflict,
-				expireAt:         expirePtr,
-				restoreClaimName: target,
-				message:          msg,
-				readyStatus:      metav1.ConditionFalse,
-				readyReason:      eventReasonRestoreConflict,
-				readyMessage:     msg,
-			}); err != nil {
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{RequeueAfter: delay}, nil
+			return r.postponeRestoreConflict(ctx, pv, tv, target, expirePtr, msg, logMsg)
 		}
 		restoredUID = existing.UID
 	}
@@ -1075,35 +1429,32 @@ func (r *TrashReconciler) executeRestore(ctx context.Context, pv *corev1.Persist
 		}
 	}
 
-	if claimRefNeedsAlign(pv.Spec.ClaimRef, tv.Namespace, target, restoredUID) {
-		patch := pvMergePatch{
-			Spec: &pvMergeSpec{
-				ClaimRef: &pvMergeClaimRef{
-					APIVersion: new("v1"),
-					Kind:       new("PersistentVolumeClaim"),
-					Namespace:  new(tv.Namespace),
-					Name:       new(target),
-				},
-			},
+	// Create the restored PVC BEFORE updating pv.Spec.ClaimRef so ClaimRef.UID
+	// is never cleared to empty (eliminating any hijack window on error/restart).
+	if !pvcExists {
+		uid, res, done, createErr := r.createRestoredClaim(ctx, pv, tv, target, expirePtr)
+		if done {
+			return res, createErr
 		}
+		restoredUID = uid
+	}
+
+	if claimRefNeedsAlign(pv.Spec.ClaimRef, tv.Namespace, target, restoredUID) {
+		claimRefPatch := &pvMergeClaimRef{
+			apiVersion:           "v1",
+			kind:                 "PersistentVolumeClaim",
+			namespace:            tv.Namespace,
+			name:                 target,
+			uid:                  restoredUID,
+			clearUID:             restoredUID == "",
+			clearResourceVersion: true,
+		}
+		patch := pvMergePatch{claimRef: claimRefPatch}
 		if _, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, patch); err != nil {
 			return ctrl.Result{}, err
 		}
-		log.Info("Aligned PersistentVolume claimRef for restoration", "name", pv.Name, "namespace", tv.Namespace, "target", target)
-	}
-
-	if !pvcExists {
-		pvc := buildRestoredPVC(pv, tv, target)
-		if err := r.Create(ctx, pvc); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-			}
-			return ctrl.Result{}, err
-		}
-		metrics.RecordOperation(metrics.OpRestore, metrics.ResultStarted)
-		r.recordNormal(tv, pv, eventReasonRestoring, eventActionRestore,
-			"Created restored PersistentVolumeClaim %s for PersistentVolume %s", target, pv.Name)
-		log.Info("Created restored PersistentVolumeClaim", "name", target, "namespace", tv.Namespace, "volume", pv.Name)
+		log.Info("Aligned PersistentVolume claimRef for restoration",
+			"name", pv.Name, "namespace", tv.Namespace, "target", target, "claimUID", restoredUID)
 	}
 
 	msg := fmt.Sprintf("Waiting for PersistentVolumeClaim %s to bind", target)
@@ -1120,6 +1471,31 @@ func (r *TrashReconciler) executeRestore(ctx context.Context, pv *corev1.Persist
 	}
 
 	return ctrl.Result{}, nil
+}
+
+func (r *TrashReconciler) failRestoreInvalid(
+	ctx context.Context,
+	pv *corev1.PersistentVolume,
+	tv *voltrashv1alpha1.TrashedVolume,
+	target string,
+	expirePtr *time.Time,
+	msg string,
+) error {
+	if tv.Status.Phase != voltrashv1alpha1.TrashedVolumePhaseRestoreInvalid || tv.Status.Message != msg {
+		metrics.RecordOperation(metrics.OpRestore, metrics.ResultInvalid)
+		recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonRestoreInvalid, eventActionRestore, "%s", msg)
+		logf.FromContext(ctx).Info("Rejected restoration due to invalid restore specification",
+			"name", tv.Name, "namespace", tv.Namespace, "volume", pv.Name, "reason", msg)
+	}
+	return r.syncStatus(ctx, tv, desiredStatus{
+		phase:            voltrashv1alpha1.TrashedVolumePhaseRestoreInvalid,
+		expireAt:         expirePtr,
+		restoreClaimName: target,
+		message:          msg,
+		readyStatus:      metav1.ConditionFalse,
+		readyReason:      eventReasonRestoreInvalid,
+		readyMessage:     msg,
+	})
 }
 
 // reconcilePurge handles immediate reclamation requested via spec.purge=true.
@@ -1139,7 +1515,7 @@ func (r *TrashReconciler) reconcilePurge(
 	if !r.AllowPurge {
 		if tv.Status.Phase != voltrashv1alpha1.TrashedVolumePhasePurgeDisabled {
 			metrics.RecordOperation(metrics.OpPurge, metrics.ResultDisabled)
-			r.recordWarning(tv, pv, eventReasonPurgeDisabled, eventActionPurge, "%s", msgPurgeDisabledGlobal)
+			recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonPurgeDisabled, eventActionPurge, "%s", msgPurgeDisabledGlobal)
 			logf.FromContext(ctx).Info("Rejected purge because immediate purge is disabled",
 				"name", tv.Name, "namespace", tv.Namespace, "volume", pv.Name)
 		}
@@ -1165,10 +1541,10 @@ func (r *TrashReconciler) reconcilePurge(
 					"annotation", trash.AnnotationAllowPurge,
 					"value", raw,
 					"volume", pv.Name)
-				r.recordWarning(ns, pv, eventReasonInvalidAllowPurge, eventActionPurge,
+				recordEvent(r.Recorder, ns, pv, corev1.EventTypeWarning, eventReasonInvalidAllowPurge, eventActionPurge,
 					"Invalid annotation %s=%q on Namespace; treating immediate purge as disabled",
 					trash.AnnotationAllowPurge, raw)
-				r.recordWarning(tv, pv, eventReasonPurgeDisabled, eventActionPurge, "%s", msg)
+				recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonPurgeDisabled, eventActionPurge, "%s", msg)
 			}
 			return r.reconcileExpiry(ctx, pv, tv, ns, nsLoaded, msg)
 		}
@@ -1176,7 +1552,7 @@ func (r *TrashReconciler) reconcilePurge(
 			msg := fmt.Sprintf("Immediate purge is disabled by Namespace %s annotation %s=false", ns.Name, trash.AnnotationAllowPurge)
 			if tv.Status.Phase != voltrashv1alpha1.TrashedVolumePhasePurgeDisabled || tv.Status.Message != msg {
 				metrics.RecordOperation(metrics.OpPurge, metrics.ResultDisabled)
-				r.recordWarning(tv, pv, eventReasonPurgeDisabled, eventActionPurge, "%s", msg)
+				recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonPurgeDisabled, eventActionPurge, "%s", msg)
 				logf.FromContext(ctx).Info("Rejected purge because immediate purge is disabled for Namespace",
 					"name", tv.Name, "namespace", tv.Namespace, "volume", pv.Name)
 			}
@@ -1189,11 +1565,7 @@ func (r *TrashReconciler) reconcilePurge(
 	now := r.now().UTC().Truncate(time.Second)
 	if curExpire, ok := trash.ExpireAtFrom(pv.Annotations); !ok || curExpire.After(now) {
 		updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, pvMergePatch{
-			Metadata: pvMergeMetadata{
-				Annotations: map[string]*string{
-					trash.AnnotationExpireAt: new(now.Format(time.RFC3339)),
-				},
-			},
+			annotations: []kvPatch{kvSet(trash.AnnotationExpireAt, trash.FormatTime(now))},
 		})
 		if err != nil {
 			return ctrl.Result{}, err
@@ -1211,18 +1583,14 @@ func (r *TrashReconciler) reconcilePurge(
 // back at its deleted claim UID so the PV controller marks it Released again
 // and no other claim can bind to it.
 func (r *TrashReconciler) releaseAbandonedRestore(ctx context.Context, pv *corev1.PersistentVolume) (*corev1.PersistentVolume, error) {
-	uid := types.UID(pv.Annotations[trash.AnnotationClaimUID])
-	if uid == "" {
-		uid = trash.AbandonedUID
-	}
+	uid := originalClaimUID(pv)
 	if pv.Spec.ClaimRef.UID == uid {
 		return pv, nil
 	}
 	patch := pvMergePatch{
-		Spec: &pvMergeSpec{
-			ClaimRef: &pvMergeClaimRef{
-				UID: new(uid),
-			},
+		claimRef: &pvMergeClaimRef{
+			uid:                  uid,
+			clearResourceVersion: true,
 		},
 	}
 	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, patch)
@@ -1278,12 +1646,16 @@ func claimRefNeedsAlign(ref *corev1.ObjectReference, ns, target string, restored
 	if ref == nil || ref.Namespace != ns || ref.Name != target {
 		return true
 	}
+	if restoredUID != "" {
+		// Do not require ref.ResourceVersion == "" once ref.UID already matches
+		// restoredUID: kube-controller-manager populates ClaimRef.ResourceVersion
+		// before setting pv.Status.Phase=Bound, and clearing it would fight bind.
+		return ref.UID != restoredUID
+	}
 	if ref.UID == "" {
 		return ref.ResourceVersion != ""
 	}
-	// Preserve the UID once kube-controller-manager binds the recreated PVC
-	// before transitioning pv.Status.Phase to Bound.
-	return restoredUID == "" || ref.UID != restoredUID
+	return true
 }
 
 func buildRestoredPVC(pv *corev1.PersistentVolume, tv *voltrashv1alpha1.TrashedVolume, target string) *corev1.PersistentVolumeClaim {
@@ -1355,25 +1727,24 @@ func (r *TrashReconciler) finishRestore(ctx context.Context, pv *corev1.Persiste
 	}
 
 	patch := pvMergePatch{
-		Metadata: pvMergeMetadata{
-			Labels: map[string]*string{
-				trash.LabelTrash: nil,
-			},
-			Annotations: map[string]*string{
-				trash.AnnotationTrashedAt:        nil,
-				trash.AnnotationExpireAt:         nil,
-				trash.AnnotationTrashedVolume:    nil,
-				trash.AnnotationTrashedVolumeUID: nil,
-				trash.AnnotationClaimUID:         nil,
-			},
+		labels: []kvPatch{kvDelete(trash.LabelTrash)},
+		annotations: []kvPatch{
+			kvDelete(trash.AnnotationTrashedAt),
+			kvDelete(trash.AnnotationExpireAt),
+			kvDelete(trash.AnnotationTrashedVolume),
+			kvDelete(trash.AnnotationTrashedVolumeUID),
+			kvDelete(trash.AnnotationClaimUID),
 		},
 	}
 	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, patch)
 	if err != nil {
 		return err
 	}
+	if r.quotaTracker.attached.Load() {
+		r.quotaTracker.recordRemoved(pv.Name)
+	}
 	metrics.RecordOperation(metrics.OpRestore, metrics.ResultSuccess)
-	r.recordNormal(updatedPV, nil, eventReasonRestored, eventActionRestore,
+	recordEvent(r.Recorder, updatedPV, nil, corev1.EventTypeNormal, eventReasonRestored, eventActionRestore,
 		"Completed restoration of PersistentVolume %s", pv.Name)
 	log.Info("Completed restoration of PersistentVolume", "name", pv.Name)
 	return nil
@@ -1383,11 +1754,7 @@ func (r *TrashReconciler) effectiveMaxRetention() time.Duration {
 	if r.MaxRetention <= 0 {
 		return 0
 	}
-	defaultRet := r.DefaultRetention
-	if defaultRet <= 0 {
-		defaultRet = trash.DefaultRetention
-	}
-	return max(r.MaxRetention, defaultRet)
+	return max(r.MaxRetention, r.defaultRetention())
 }
 
 // reconcileExtend applies a tenant spec.extendUntil request monotonically onto
@@ -1405,7 +1772,7 @@ func (r *TrashReconciler) reconcileExtend(
 	requested := tv.Spec.ExtendUntil.Time.UTC().Truncate(time.Second)
 	current := currentExpire.UTC().Truncate(time.Second)
 	if !requested.After(current) {
-		msg := fmt.Sprintf("Expiration extended to %s", current.Format(time.RFC3339))
+		msg := fmt.Sprintf("Expiration extended to %s", trash.FormatTime(current))
 		return pv, current, &metav1.Condition{
 			Type:    voltrashv1alpha1.ConditionTypeRetentionExtended,
 			Status:  metav1.ConditionTrue,
@@ -1422,14 +1789,14 @@ func (r *TrashReconciler) reconcileExtend(
 		maxDeadline := trashedAt.Add(maxLimit).UTC().Truncate(time.Second)
 		if requested.After(maxDeadline) {
 			msg := fmt.Sprintf("Requested extendUntil %s exceeds maximum retention deadline %s",
-				requested.Format(time.RFC3339), maxDeadline.Format(time.RFC3339))
+				trash.FormatTime(requested), trash.FormatTime(maxDeadline))
 			prev := apimeta.FindStatusCondition(tv.Status.Conditions, voltrashv1alpha1.ConditionTypeRetentionExtended)
 			if prev == nil || prev.Status != metav1.ConditionFalse || prev.Reason != eventReasonExtendRejected || prev.Message != msg {
 				metrics.RecordOperation(metrics.OpExtend, metrics.ResultRejected)
-				r.recordWarning(tv, pv, eventReasonExtendRejected, eventActionExtend, "%s", msg)
+				recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonExtendRejected, eventActionExtend, "%s", msg)
 				logf.FromContext(ctx).Info("Rejected retention extension for PersistentVolume",
 					"name", pv.Name, "namespace", tv.Namespace, "trashedVolume", tv.Name,
-					"requested", requested.Format(time.RFC3339), "maxDeadline", maxDeadline.Format(time.RFC3339))
+					"requested", trash.FormatTime(requested), "maxDeadline", trash.FormatTime(maxDeadline))
 			}
 			return pv, current, &metav1.Condition{
 				Type:    voltrashv1alpha1.ConditionTypeRetentionExtended,
@@ -1441,22 +1808,18 @@ func (r *TrashReconciler) reconcileExtend(
 	}
 
 	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, pvMergePatch{
-		Metadata: pvMergeMetadata{
-			Annotations: map[string]*string{
-				trash.AnnotationExpireAt: new(requested.Format(time.RFC3339)),
-			},
-		},
+		annotations: []kvPatch{kvSet(trash.AnnotationExpireAt, trash.FormatTime(requested))},
 	})
 	if err != nil {
 		return pv, current, nil, "", err
 	}
 
 	metrics.RecordOperation(metrics.OpExtend, metrics.ResultSuccess)
-	msg := fmt.Sprintf("Expiration extended to %s", requested.Format(time.RFC3339))
-	r.recordNormal(tv, updatedPV, eventReasonRetentionExtended, eventActionExtend,
-		"Extended expiration of PersistentVolume %s to %s", pv.Name, requested.Format(time.RFC3339))
+	msg := fmt.Sprintf("Expiration extended to %s", trash.FormatTime(requested))
+	recordEvent(r.Recorder, tv, updatedPV, corev1.EventTypeNormal, eventReasonRetentionExtended, eventActionExtend,
+		"Extended expiration of PersistentVolume %s to %s", pv.Name, trash.FormatTime(requested))
 	logf.FromContext(ctx).Info("Extended expiration of PersistentVolume",
-		"name", pv.Name, "namespace", tv.Namespace, "trashedVolume", tv.Name, "expireAt", requested.Format(time.RFC3339))
+		"name", pv.Name, "namespace", tv.Namespace, "trashedVolume", tv.Name, "expireAt", trash.FormatTime(requested))
 
 	return updatedPV, requested, &metav1.Condition{
 		Type:    voltrashv1alpha1.ConditionTypeRetentionExtended,
@@ -1495,13 +1858,9 @@ func (r *TrashReconciler) reconcileExpiry(
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		expire = now.Add(retention)
+		expire = now.UTC().Truncate(time.Second).Add(retention)
 		updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, pvMergePatch{
-			Metadata: pvMergeMetadata{
-				Annotations: map[string]*string{
-					trash.AnnotationExpireAt: new(expire.UTC().Format(time.RFC3339)),
-				},
-			},
+			annotations: []kvPatch{kvSet(trash.AnnotationExpireAt, trash.FormatTime(expire))},
 		})
 		if err != nil {
 			return ctrl.Result{}, err
@@ -1511,7 +1870,7 @@ func (r *TrashReconciler) reconcileExpiry(
 
 	var extendCond *metav1.Condition
 	var extendMsg string
-	if tv != nil && purgeDisabledMsg == "" {
+	if tv != nil {
 		var err error
 		pv, expire, extendCond, extendMsg, err = r.reconcileExtend(ctx, pv, tv, expire)
 		if err != nil {
@@ -1570,6 +1929,15 @@ func (r *TrashReconciler) reconcileExpiry(
 	return ctrl.Result{}, nil
 }
 
+func deterministicJitter(key string, maxJitter time.Duration) time.Duration {
+	if maxJitter <= 0 {
+		return 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(key))
+	return time.Duration(h.Sum64() % uint64(maxJitter))
+}
+
 func (r *TrashReconciler) finishWaitingExpiry(
 	ctx context.Context,
 	pv *corev1.PersistentVolume,
@@ -1584,10 +1952,10 @@ func (r *TrashReconciler) finishWaitingExpiry(
 	requeueAfter := wait
 	if tv != nil && r.ExpiringSoonThreshold > 0 {
 		if wait <= r.ExpiringSoonThreshold {
-			msg := fmt.Sprintf("TrashedVolume will expire at %s", expire.UTC().Format(time.RFC3339))
+			msg := fmt.Sprintf("TrashedVolume will expire at %s", trash.FormatTime(expire))
 			prev := apimeta.FindStatusCondition(tv.Status.Conditions, voltrashv1alpha1.ConditionTypeExpiringSoon)
 			if prev == nil || prev.Status != metav1.ConditionTrue || prev.Message != msg {
-				r.recordWarning(tv, pv, eventReasonExpiringSoon, eventActionExpire, "%s", msg)
+				recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonExpiringSoon, eventActionExpire, "%s", msg)
 			}
 			expiringSoonCond = &metav1.Condition{
 				Type:    voltrashv1alpha1.ConditionTypeExpiringSoon,
@@ -1601,6 +1969,12 @@ func (r *TrashReconciler) finishWaitingExpiry(
 	}
 	if err := r.syncWaitingStatus(ctx, tv, expire, extendCond, extendMsg, purgeDisabledMsg, expiringSoonCond, nil); err != nil {
 		return ctrl.Result{}, err
+	}
+	if r.ExpiryJitter > 0 && requeueAfter > 10*time.Second {
+		capJitter := min(r.ExpiryJitter, requeueAfter/20)
+		if capJitter > 0 {
+			requeueAfter += deterministicJitter(pv.Name, capJitter)
+		}
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
@@ -1624,7 +1998,7 @@ func (r *TrashReconciler) syncWaitingStatus(
 		message:               extendMsg,
 		readyStatus:           metav1.ConditionTrue,
 		readyReason:           eventReasonTrashed,
-		readyMessage:          fmt.Sprintf("Volume retained in trash until %s", expire.UTC().Format(time.RFC3339)),
+		readyMessage:          fmt.Sprintf("Volume retained in trash until %s", trash.FormatTime(expire)),
 		extendCondition:       extendCond,
 		expiringSoonCondition: expiringSoonCond,
 		expiryPausedCondition: expiryPausedCond,
@@ -1667,9 +2041,12 @@ func (r *TrashReconciler) reclaimPVWithResult(
 	if err != nil {
 		return err
 	}
+	if r.quotaTracker.attached.Load() {
+		r.quotaTracker.recordRemoved(pv.Name)
+	}
 
 	metrics.RecordOperation(metricOp, metricResult)
-	r.recordNormal(updatedPV, nil, eventReason, eventAction,
+	recordEvent(r.Recorder, updatedPV, nil, corev1.EventTypeNormal, eventReason, eventAction,
 		"Released PersistentVolume %s for reclamation with policy %s", pv.Name, reclaimPolicy)
 	logf.FromContext(ctx).Info("Released PersistentVolume for reclamation",
 		"name", pv.Name,
@@ -1691,6 +2068,63 @@ type desiredStatus struct {
 	expiryPausedCondition *metav1.Condition
 }
 
+func conditionMatches(cur []metav1.Condition, condType string, want *metav1.Condition, gen int64) bool {
+	existing := apimeta.FindStatusCondition(cur, condType)
+	if want == nil {
+		return existing == nil
+	}
+	if existing == nil {
+		return false
+	}
+	return existing.Status == want.Status &&
+		existing.ObservedGeneration == gen &&
+		existing.Reason == want.Reason &&
+		existing.Message == want.Message
+}
+
+// statusMatches checks whether cur already matches want without allocating or
+// DeepCopying tv, making no-op reconciles zero-alloc.
+func statusMatches(cur *voltrashv1alpha1.TrashedVolumeStatus, gen int64, want *desiredStatus) bool {
+	if cur.ObservedGeneration != gen ||
+		cur.Phase != want.phase ||
+		cur.RestoreClaimName != want.restoreClaimName ||
+		cur.Message != want.message {
+		return false
+	}
+	if want.expireAt == nil {
+		if cur.ExpireAt != nil {
+			return false
+		}
+	} else if cur.ExpireAt == nil || !cur.ExpireAt.Time.UTC().Truncate(time.Second).Equal(want.expireAt.UTC().Truncate(time.Second)) {
+		return false
+	}
+
+	expectedCount := 1
+	if want.extendCondition != nil {
+		expectedCount++
+	}
+	if want.expiringSoonCondition != nil {
+		expectedCount++
+	}
+	if want.expiryPausedCondition != nil {
+		expectedCount++
+	}
+	if len(cur.Conditions) != expectedCount {
+		return false
+	}
+
+	readyWant := metav1.Condition{
+		Type:    voltrashv1alpha1.ConditionTypeReady,
+		Status:  want.readyStatus,
+		Reason:  want.readyReason,
+		Message: want.readyMessage,
+	}
+	return conditionMatches(cur.Conditions, voltrashv1alpha1.ConditionTypeReady, &readyWant, gen) &&
+		conditionMatches(cur.Conditions, voltrashv1alpha1.ConditionTypeRetentionExtended, want.extendCondition, gen) &&
+		conditionMatches(cur.Conditions, voltrashv1alpha1.ConditionTypeExpiringSoon, want.expiringSoonCondition, gen) &&
+		conditionMatches(cur.Conditions, voltrashv1alpha1.ConditionTypeExpiryPaused, want.expiryPausedCondition, gen)
+}
+
 func setOrRemoveCondition(conditions *[]metav1.Condition, condType string, desired *metav1.Condition, gen int64) {
 	if desired != nil {
 		cond := *desired
@@ -1701,59 +2135,80 @@ func setOrRemoveCondition(conditions *[]metav1.Condition, condType string, desir
 	}
 }
 
-// syncStatus writes tv.Status only when it differs from the desired state,
-// operating on a DeepCopy so cached objects (DefaultUnsafeDisableDeepCopy) are
-// never mutated in place.
+type tvStatusPatchMeta struct {
+	ResourceVersion string `json:"resourceVersion,omitempty"`
+}
+
+type tvStatusPatchBody struct {
+	ObservedGeneration int64                               `json:"observedGeneration"`
+	Phase              voltrashv1alpha1.TrashedVolumePhase `json:"phase"`
+	ExpireAt           *metav1.Time                        `json:"expireAt"`
+	RestoreClaimName   *string                             `json:"restoreClaimName"`
+	Message            *string                             `json:"message"`
+	Conditions         []metav1.Condition                  `json:"conditions"`
+}
+
+type tvStatusMergePatch struct {
+	Metadata tvStatusPatchMeta `json:"metadata"`
+	Status   tvStatusPatchBody `json:"status"`
+}
+
+// syncStatus writes tv.Status via a minimal RFC 7396 Status MergePatch only when
+// the status actually differs from want, avoiding DeepCopy on no-op reconciles
+// and never re-sending Spec over the wire.
 func (r *TrashReconciler) syncStatus(ctx context.Context, tv *voltrashv1alpha1.TrashedVolume, want desiredStatus) error {
-	updated := tv.DeepCopy()
-	updated.Status.ObservedGeneration = tv.Generation
-	updated.Status.Phase = want.phase
-	updated.Status.RestoreClaimName = want.restoreClaimName
-	updated.Status.Message = want.message
-	if want.expireAt != nil {
-		t := metav1.NewTime(want.expireAt.UTC().Truncate(time.Second))
-		updated.Status.ExpireAt = &t
-	} else {
-		updated.Status.ExpireAt = nil
+	if statusMatches(&tv.Status, tv.Generation, &want) {
+		return nil
 	}
 
-	apimeta.SetStatusCondition(&updated.Status.Conditions, metav1.Condition{
+	conditions := slices.Clone(tv.Status.Conditions)
+	apimeta.SetStatusCondition(&conditions, metav1.Condition{
 		Type:               voltrashv1alpha1.ConditionTypeReady,
 		Status:             want.readyStatus,
 		ObservedGeneration: tv.Generation,
 		Reason:             want.readyReason,
 		Message:            want.readyMessage,
 	})
-	setOrRemoveCondition(&updated.Status.Conditions, voltrashv1alpha1.ConditionTypeRetentionExtended, want.extendCondition, tv.Generation)
-	setOrRemoveCondition(&updated.Status.Conditions, voltrashv1alpha1.ConditionTypeExpiringSoon, want.expiringSoonCondition, tv.Generation)
-	setOrRemoveCondition(&updated.Status.Conditions, voltrashv1alpha1.ConditionTypeExpiryPaused, want.expiryPausedCondition, tv.Generation)
+	setOrRemoveCondition(&conditions, voltrashv1alpha1.ConditionTypeRetentionExtended, want.extendCondition, tv.Generation)
+	setOrRemoveCondition(&conditions, voltrashv1alpha1.ConditionTypeExpiringSoon, want.expiringSoonCondition, tv.Generation)
+	setOrRemoveCondition(&conditions, voltrashv1alpha1.ConditionTypeExpiryPaused, want.expiryPausedCondition, tv.Generation)
 
-	if statusEqual(&tv.Status, &updated.Status) {
-		return nil
+	var expireMeta *metav1.Time
+	if want.expireAt != nil {
+		t := metav1.NewTime(want.expireAt.UTC().Truncate(time.Second))
+		expireMeta = &t
 	}
-	return r.Status().Update(ctx, updated)
-}
+	var restoreClaimPtr *string
+	if want.restoreClaimName != "" {
+		restoreClaimPtr = &want.restoreClaimName
+	}
+	var msgPtr *string
+	if want.message != "" {
+		msgPtr = &want.message
+	}
 
-func statusEqual(a, b *voltrashv1alpha1.TrashedVolumeStatus) bool {
-	if a.ObservedGeneration != b.ObservedGeneration ||
-		a.Phase != b.Phase ||
-		a.RestoreClaimName != b.RestoreClaimName ||
-		a.Message != b.Message ||
-		!equalMetaTime(a.ExpireAt, b.ExpireAt) ||
-		len(a.Conditions) != len(b.Conditions) {
-		return false
+	patchPayload := tvStatusMergePatch{
+		Metadata: tvStatusPatchMeta{ResourceVersion: tv.ResourceVersion},
+		Status: tvStatusPatchBody{
+			ObservedGeneration: tv.Generation,
+			Phase:              want.phase,
+			ExpireAt:           expireMeta,
+			RestoreClaimName:   restoreClaimPtr,
+			Message:            msgPtr,
+			Conditions:         conditions,
+		},
 	}
-	for i := range a.Conditions {
-		ca, cb := a.Conditions[i], b.Conditions[i]
-		if ca.Type != cb.Type ||
-			ca.Status != cb.Status ||
-			ca.ObservedGeneration != cb.ObservedGeneration ||
-			ca.Reason != cb.Reason ||
-			ca.Message != cb.Message {
-			return false
-		}
+	data, err := json.Marshal(&patchPayload)
+	if err != nil {
+		return err
 	}
-	return true
+	target := &voltrashv1alpha1.TrashedVolume{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      tv.Name,
+			Namespace: tv.Namespace,
+		},
+	}
+	return r.Status().Patch(ctx, target, client.RawPatch(types.MergePatchType, data))
 }
 
 func equalMetaTime(a, b *metav1.Time) bool {
@@ -1786,12 +2241,42 @@ func deleteWithPreconditions(ctx context.Context, c client.Client, obj client.Ob
 	return true, nil
 }
 
-func (r *TrashReconciler) byTrashedVolume(_ context.Context, o client.Object) []reconcile.Request {
+// byTrashedVolume maps a TrashedVolume event to its backing PV while silently
+// dropping forged, nonexistent, unmanaged, or cross-namespace TrashedVolumes so
+// an attacker cannot flood the PV workqueue or bypass conflict backoff.
+func (r *TrashReconciler) byTrashedVolume(ctx context.Context, o client.Object) []reconcile.Request {
 	tv, ok := o.(*voltrashv1alpha1.TrashedVolume)
 	if !ok || tv.Spec.VolumeName == "" {
 		return nil
 	}
+	pv := &corev1.PersistentVolume{}
+	if err := r.Get(ctx, types.NamespacedName{Name: tv.Spec.VolumeName}, pv); err != nil {
+		return nil
+	}
+	if !trash.IsManaged(pv.Labels) || !trash.IsTrashed(pv.Labels) {
+		return nil
+	}
+	if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Namespace != tv.Namespace {
+		return nil
+	}
+	if expectedTV := pv.Annotations[trash.AnnotationTrashedVolume]; expectedTV != "" && expectedTV != tv.Name {
+		return nil
+	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: tv.Spec.VolumeName}}}
+}
+
+func (r *TrashReconciler) trashedPVsInNamespace(ctx context.Context, o client.Object) []reconcile.Request {
+	pvs, err := lookupPVsByIndex(ctx, r.pvIndexer, r.Client, IndexPVByTrashedNamespace, o.GetName())
+	if err != nil {
+		return nil
+	}
+	out := make([]reconcile.Request, 0, len(pvs))
+	for _, pv := range pvs {
+		if pv.Status.Phase == corev1.VolumeReleased {
+			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: pv.Name}})
+		}
+	}
+	return out
 }
 
 func isRelevantTrashPV(o client.Object) bool {
@@ -1831,14 +2316,42 @@ func tvSpecChanged(oldTV, newTV *voltrashv1alpha1.TrashedVolume) bool {
 	return oldTV.Spec.Restore != newTV.Spec.Restore ||
 		oldTV.Spec.RestoreClaimName != newTV.Spec.RestoreClaimName ||
 		oldTV.Spec.Purge != newTV.Spec.Purge ||
-		!equalMetaTime(oldTV.Spec.ExtendUntil, newTV.Spec.ExtendUntil) ||
-		!maps.Equal(oldTV.Spec.RestoreLabels, newTV.Spec.RestoreLabels) ||
-		!maps.Equal(oldTV.Spec.RestoreAnnotations, newTV.Spec.RestoreAnnotations)
+		!equalMetaTime(oldTV.Spec.ExtendUntil, newTV.Spec.ExtendUntil)
+}
+
+func (r *TrashReconciler) attachQuotaTracker(ctx context.Context, k8sCache cache.Cache) error {
+	pvInf, err := k8sCache.GetInformer(ctx, &corev1.PersistentVolume{})
+	if err != nil {
+		return err
+	}
+	if _, err := pvInf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) { r.quotaTracker.observePV(obj) },
+		UpdateFunc: func(oldObj, obj any) {
+			if o, ok1 := oldObj.(metav1.Object); ok1 {
+				if n, ok2 := obj.(metav1.Object); ok2 && n.GetResourceVersion() != "" && o.GetResourceVersion() == n.GetResourceVersion() {
+					return
+				}
+			}
+			r.quotaTracker.observePV(obj)
+		},
+		DeleteFunc: func(obj any) { r.quotaTracker.deletePV(obj) },
+	}); err != nil {
+		return err
+	}
+	r.quotaTracker.attached.Store(true)
+	return nil
 }
 
 // SetupWithManager registers TrashReconciler with the Manager.
 func (r *TrashReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if err := setupTrashFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
+	pvIndexer, err := registerPVIndexes(context.Background(), mgr.GetCache(), mgr.GetFieldIndexer(), map[string]client.IndexerFunc{
+		IndexPVByTrashedNamespace: IndexPVByTrashedNamespaceFunc,
+	})
+	if err != nil {
+		return err
+	}
+	r.pvIndexer = pvIndexer
+	if err := r.attachQuotaTracker(context.Background(), mgr.GetCache()); err != nil {
 		return err
 	}
 	if _, err := mgr.GetCache().GetInformer(context.Background(), newStorageClassMeta()); err != nil {
@@ -1865,7 +2378,13 @@ func (r *TrashReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldTV, ok1 := e.ObjectOld.(*voltrashv1alpha1.TrashedVolume)
 			newTV, ok2 := e.ObjectNew.(*voltrashv1alpha1.TrashedVolume)
-			return ok1 && ok2 && tvSpecChanged(oldTV, newTV)
+			if !ok1 || !ok2 {
+				return false
+			}
+			// Ignore restore-metadata-only edits when restore=false (blocking
+			// reconcile storms); when restore=true, generation bumps still wake
+			// reconciliation so tenants can fix invalid restoreLabels/Annotations.
+			return tvSpecChanged(oldTV, newTV) || (newTV.Spec.Restore && oldTV.Generation != newTV.Generation)
 		},
 		DeleteFunc: func(e event.DeleteEvent) bool {
 			tv, ok := e.Object.(*voltrashv1alpha1.TrashedVolume)
@@ -1873,10 +2392,24 @@ func (r *TrashReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
+	nsAllowPurgePredicate := predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil || e.ObjectOld.GetResourceVersion() == e.ObjectNew.GetResourceVersion() {
+				return false
+			}
+			oldVal, oldOK := e.ObjectOld.GetAnnotations()[trash.AnnotationAllowPurge]
+			newVal, newOK := e.ObjectNew.GetAnnotations()[trash.AnnotationAllowPurge]
+			return oldOK != newOK || oldVal != newVal
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.PersistentVolume{}, builder.WithPredicates(managedPV)).
 		Watches(&voltrashv1alpha1.TrashedVolume{}, handler.EnqueueRequestsFromMapFunc(r.byTrashedVolume), builder.WithPredicates(tvPredicate)).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.trashedPVsInNamespace), builder.OnlyMetadata, builder.WithPredicates(nsAllowPurgePredicate)).
 		WithOptions(ctrlconfig.Options{MaxConcurrentReconciles: maxConcurrent(r.MaxConcurrentReconciles)}).
 		Named("voltrash-trash").
 		Complete(r)

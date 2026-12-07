@@ -21,8 +21,11 @@ spec:
       scrapeTimeout: {{ . }}
       {{- end }}
       {{- if .Values.metrics.secure }}
-      {{- with .Values.metrics.serviceMonitor.bearerTokenFile }}
-      bearerTokenFile: {{ . }}
+      {{- if .Values.metrics.serviceMonitor.authorization }}
+      authorization:
+        {{- toYaml .Values.metrics.serviceMonitor.authorization | nindent 8 }}
+      {{- else if .Values.metrics.serviceMonitor.bearerTokenFile }}
+      bearerTokenFile: {{ .Values.metrics.serviceMonitor.bearerTokenFile }}
       {{- end }}
       {{- with .Values.metrics.serviceMonitor.tlsConfig }}
       tlsConfig:

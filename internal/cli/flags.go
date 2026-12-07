@@ -17,12 +17,17 @@ limitations under the License.
 package cli
 
 import (
-	"flag"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
+	"github.com/spf13/pflag"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/scclabs/voltrash/internal/trash"
 )
 
 const (
@@ -39,49 +44,60 @@ const (
 	flagYes        = "yes"
 	flagLabel      = "label"
 	flagAnnotation = "annotation"
+	flagChunkSize  = "chunk-size"
 
-	jsonFieldSpec = "spec"
+	jsonFieldMetadata = "metadata"
+	jsonFieldSpec     = "spec"
+	jsonFieldRestore  = "restore"
+	jsonFieldPurge    = "purge"
 
 	errFmtGetTrashedVolume   = "get trashedvolume %s/%s: %w"
 	errFmtPatchTrashedVolume = "patch trashedvolume %s/%s: %w"
-
-	maxRestoreMetadataEntries  = 32
-	maxRestoreAnnotationLength = 1024
 )
 
-var reservedMetadataPrefixes = []string{
-	"voltrash.scclabs.dev/",
-	"kubernetes.io/",
-	"k8s.io/",
-	"pv.kubernetes.io/",
-	"volume.kubernetes.io/",
-	"volume.beta.kubernetes.io/",
+type flagScope struct {
+	kube      bool
+	namespace bool
+	allNS     bool
+	output    bool
 }
 
-type boolFlag interface {
-	IsBoolFlag() bool
+func newSubcommandFlagSet(name string, opts *GlobalOptions, scope flagScope) *pflag.FlagSet {
+	fs := pflag.NewFlagSet(name, pflag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.SetInterspersed(true)
+	if scope.kube {
+		fs.StringVar(&opts.Kubeconfig, "kubeconfig", opts.Kubeconfig, "Path to the kubeconfig file")
+		fs.StringVar(&opts.Context, "context", opts.Context, "Name of the kubeconfig context to use")
+	}
+	if scope.namespace {
+		fs.StringVarP(&opts.Namespace, "namespace", "n", opts.Namespace, "Kubernetes namespace")
+	}
+	if scope.allNS {
+		fs.BoolVarP(&opts.AllNamespaces, "all-namespaces", "A", opts.AllNamespaces, "Operate across all namespaces")
+	}
+	if scope.output {
+		fs.StringVarP(&opts.Output, "output", "o", opts.Output, "Output format")
+	}
+	return fs
 }
 
-type stringSliceFlag []string
-
-func (s *stringSliceFlag) String() string {
-	return strings.Join(*s, ",")
-}
-
-func (s *stringSliceFlag) Set(val string) error {
-	*s = append(*s, val)
+// validatePreParsedGlobalFlags rejects global flags supplied before a subcommand
+// when that subcommand does not support them.
+func validatePreParsedGlobalFlags(cmdName string, opts GlobalOptions, scope flagScope) error {
+	if !scope.namespace && opts.Namespace != "" {
+		return fmt.Errorf("--namespace is not supported for %s", cmdName)
+	}
+	if !scope.allNS && opts.AllNamespaces {
+		return fmt.Errorf("--all-namespaces is not supported for %s", cmdName)
+	}
+	if !scope.output && opts.Output != "" {
+		return fmt.Errorf("--output is not supported for %s", cmdName)
+	}
+	if opts.Namespace != "" && opts.AllNamespaces {
+		return errors.New("--namespace and --all-namespaces cannot be used together")
+	}
 	return nil
-}
-
-func bindGlobalFlags(fs *flag.FlagSet, opts *GlobalOptions) {
-	fs.StringVar(&opts.Kubeconfig, "kubeconfig", opts.Kubeconfig, "Path to the kubeconfig file")
-	fs.StringVar(&opts.Context, "context", opts.Context, "Name of the kubeconfig context to use")
-	fs.StringVar(&opts.Namespace, "namespace", opts.Namespace, "Kubernetes namespace")
-	fs.StringVar(&opts.Namespace, "n", opts.Namespace, "Kubernetes namespace (shorthand)")
-	fs.BoolVar(&opts.AllNamespaces, "all-namespaces", opts.AllNamespaces, "Operate across all namespaces")
-	fs.BoolVar(&opts.AllNamespaces, "A", opts.AllNamespaces, "Operate across all namespaces (shorthand)")
-	fs.StringVar(&opts.Output, "output", opts.Output, "Output format (table|wide|json|yaml)")
-	fs.StringVar(&opts.Output, "o", opts.Output, "Output format (shorthand)")
 }
 
 func validatePositiveTimeout(d time.Duration) error {
@@ -91,90 +107,11 @@ func validatePositiveTimeout(d time.Duration) error {
 	return nil
 }
 
-// parseLeadingFlags parses flags appearing before the first positional argument
-// (such as a subcommand name), leaving that argument and everything after it unparsed.
-func parseLeadingFlags(fs *flag.FlagSet, args []string) ([]string, error) {
-	cur := args
-	for len(cur) > 0 {
-		tok := cur[0]
-		if tok == "--" {
-			return cur[1:], nil
-		}
-		if tok == "-" || !strings.HasPrefix(tok, "-") {
-			return cur, nil
-		}
-		step, err := parseOneFlag(fs, cur)
-		if err != nil {
-			return nil, err
-		}
-		cur = cur[step:]
+func validateChunkSize(chunkSize int64) error {
+	if chunkSize <= 0 {
+		return fmt.Errorf("--chunk-size must be positive, got %d", chunkSize)
 	}
-	return nil, nil
-}
-
-// parseInterspersed parses flags anywhere in args (before, between, or after
-// positional arguments), stopping flag parsing at "--".
-func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
-	var positional []string
-	cur := args
-	for len(cur) > 0 {
-		tok := cur[0]
-		if tok == "--" {
-			positional = append(positional, cur[1:]...)
-			break
-		}
-		if tok == "-" || !strings.HasPrefix(tok, "-") {
-			positional = append(positional, tok)
-			cur = cur[1:]
-			continue
-		}
-		step, err := parseOneFlag(fs, cur)
-		if err != nil {
-			return nil, err
-		}
-		cur = cur[step:]
-	}
-	return positional, nil
-}
-
-func parseOneFlag(fs *flag.FlagSet, cur []string) (int, error) {
-	tok := cur[0]
-	trimmed, ok := strings.CutPrefix(tok, "--")
-	if !ok {
-		trimmed = strings.TrimPrefix(tok, "-")
-	}
-	name, _, hasEq := strings.Cut(trimmed, "=")
-	f := fs.Lookup(name)
-	if f == nil {
-		// Delegate to stdlib flag for standard error formatting and -h/--help detection.
-		return 0, fs.Parse(cur)
-	}
-	isBool := false
-	if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
-		isBool = true
-	}
-	if hasEq || isBool {
-		if err := fs.Parse(cur[:1]); err != nil {
-			return 0, err
-		}
-		return 1, nil
-	}
-	if len(cur) < 2 {
-		return 0, fs.Parse(cur)
-	}
-	if err := fs.Parse(cur[:2]); err != nil {
-		return 0, err
-	}
-	return 2, nil
-}
-
-func isReservedMetadataKey(key string) bool {
-	for _, prefix := range reservedMetadataPrefixes {
-		if strings.HasPrefix(key, prefix) {
-			return true
-		}
-	}
-	return false
+	return nil
 }
 
 func parseMetadataEntries(raw []string, isLabel bool) (map[string]string, error) {
@@ -191,22 +128,15 @@ func parseMetadataEntries(raw []string, isLabel bool) (map[string]string, error)
 		if !ok || key == "" {
 			return nil, fmt.Errorf("invalid %s %q: expected key=value", kind, entry)
 		}
-		if errs := validation.IsQualifiedName(key); len(errs) > 0 {
-			return nil, fmt.Errorf("invalid %s key %q: %s", kind, key, strings.Join(errs, "; "))
-		}
-		if isReservedMetadataKey(key) {
-			return nil, fmt.Errorf("%s key %q uses a reserved prefix", kind, key)
-		}
-		if isLabel {
-			if errs := validation.IsValidLabelValue(val); len(errs) > 0 {
-				return nil, fmt.Errorf("invalid label value for %q: %s", key, strings.Join(errs, "; "))
-			}
-		} else if len(val) > maxRestoreAnnotationLength {
-			return nil, fmt.Errorf("annotation value for %q exceeds maximum length of %d bytes", key, maxRestoreAnnotationLength)
-		}
 		out[key] = val
-		if len(out) > maxRestoreMetadataEntries {
-			return nil, fmt.Errorf("at most %d %ss may be specified", maxRestoreMetadataEntries, kind)
+	}
+	if isLabel {
+		if err := trash.ValidateRestoreLabels(out); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := trash.ValidateRestoreAnnotations(out); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
@@ -217,4 +147,25 @@ func validateClaimName(name string) error {
 		return fmt.Errorf("invalid claim name %q: %s", name, strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+func validateNamespaceName(name string) error {
+	if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
+		return fmt.Errorf("invalid namespace %q: %s", name, strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func buildPreconditionMeta(rv string, uid types.UID) map[string]any {
+	if rv == "" && uid == "" {
+		return nil
+	}
+	m := make(map[string]any, 2)
+	if rv != "" {
+		m["resourceVersion"] = rv
+	}
+	if uid != "" {
+		m["uid"] = string(uid)
+	}
+	return m
 }

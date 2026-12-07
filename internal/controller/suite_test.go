@@ -18,18 +18,17 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
-
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -50,73 +49,112 @@ const (
 )
 
 var (
-	ctx       context.Context
-	cancel    context.CancelFunc
-	testEnv   *envtest.Environment
-	cfg       *rest.Config
-	k8sClient client.Client
+	suiteCtx    context.Context
+	suiteCancel context.CancelFunc
+	testEnv     *envtest.Environment
+	cfg         *rest.Config
+	k8sClient   client.Client
+	envtestErr  error
 )
 
-func TestControllers(t *testing.T) {
-	RegisterFailHandler(Fail)
+func TestMain(m *testing.M) {
+	// Skip spinning up envtest when running benchmarks only (-test.run=^$) or -short.
+	runOnlyBench := false
+	for _, arg := range os.Args[1:] {
+		if arg == "-test.run=^$" || arg == "-test.short=true" {
+			runOnlyBench = true
+			break
+		}
+	}
 
-	RunSpecs(t, "Controller Suite")
+	if !runOnlyBench {
+		if err := setupEnvTest(); err != nil {
+			envtestErr = err
+		}
+	}
+
+	code := m.Run()
+
+	if suiteCancel != nil {
+		suiteCancel()
+	}
+	if testEnv != nil {
+		if err := testEnv.Stop(); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to stop envtest: %v\n", err)
+			if code == 0 {
+				code = 1
+			}
+		}
+	}
+	os.Exit(code)
 }
 
-var _ = BeforeSuite(func() {
-	logf.SetLogger(zap.New(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true)))
+func setupEnvTest() error {
+	logf.SetLogger(zap.New(zap.UseDevMode(true)))
+	suiteCtx, suiteCancel = context.WithCancel(context.Background())
 
-	ctx, cancel = context.WithCancel(context.TODO())
+	for _, add := range []func(*k8sruntime.Scheme) error{
+		corev1.AddToScheme,
+		eventsv1.AddToScheme,
+		storagev1.AddToScheme,
+		voltrashv1alpha1.AddToScheme,
+	} {
+		if err := add(scheme.Scheme); err != nil {
+			return err
+		}
+	}
 
-	var err error
-	Expect(corev1.AddToScheme(scheme.Scheme)).To(Succeed())
-	Expect(eventsv1.AddToScheme(scheme.Scheme)).To(Succeed())
-	Expect(storagev1.AddToScheme(scheme.Scheme)).To(Succeed())
-	Expect(voltrashv1alpha1.AddToScheme(scheme.Scheme)).To(Succeed())
-
-	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "..", "config", "crd", "bases"),
 		},
 		ErrorIfCRDPathMissing: true,
 	}
-
-	// Retrieve the first found binary directory to allow running tests from IDEs
-	if getFirstFoundEnvTestBinaryDir() != "" {
-		testEnv.BinaryAssetsDirectory = getFirstFoundEnvTestBinaryDir()
+	if dir := getFirstFoundEnvTestBinaryDir(); dir != "" {
+		testEnv.BinaryAssetsDirectory = dir
 	}
 
+	var err error
 	cfg, err = testEnv.Start()
-	Expect(err).NotTo(HaveOccurred())
-	Expect(cfg).NotTo(BeNil())
+	if err != nil {
+		return err
+	}
 
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
-	Expect(err).NotTo(HaveOccurred())
-	Expect(k8sClient).NotTo(BeNil())
+	if err != nil {
+		return err
+	}
 
 	// Two test namespaces: one overriding retention to 1h via annotation, and
 	// one without annotation (falls back to testDefaultRetention = 24h).
-	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+	if err := k8sClient.Create(suiteCtx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		Name:        "ns-custom",
 		Annotations: map[string]string{trash.AnnotationRetention: "1h"},
-	}})).To(Succeed())
-	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-plain"}})).To(Succeed())
+	}}); err != nil {
+		return err
+	}
+	if err := k8sClient.Create(suiteCtx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-plain"}}); err != nil {
+		return err
+	}
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme.Scheme,
 		Cache:   CacheOptions(),
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
-	Expect(err).NotTo(HaveOccurred())
+	if err != nil {
+		return err
+	}
 
-	Expect((&ProtectReconciler{
+	if err := (&ProtectReconciler{
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
 		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/protect"),
 		MaxConcurrentReconciles: 4,
-	}).SetupWithManager(mgr)).To(Succeed())
-	Expect((&TrashReconciler{
+	}).SetupWithManager(mgr); err != nil {
+		return err
+	}
+	if err := (&TrashReconciler{
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
 		DefaultRetention:        testDefaultRetention,
@@ -124,29 +162,46 @@ var _ = BeforeSuite(func() {
 		AllowPurge:              true,
 		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
 		MaxConcurrentReconciles: 4,
-	}).SetupWithManager(mgr)).To(Succeed())
+	}).SetupWithManager(mgr); err != nil {
+		return err
+	}
 
 	testCollector := metrics.NewCollector(mgr.Elected())
-	Expect(testCollector.SetupWithCache(ctx, mgr.GetCache())).To(Succeed())
+	if err := testCollector.SetupWithCache(suiteCtx, mgr.GetCache()); err != nil {
+		return err
+	}
 
 	go func() {
-		defer GinkgoRecover()
-		Expect(mgr.Start(ctx)).To(Succeed())
+		if err := mgr.Start(suiteCtx); err != nil {
+			fmt.Fprintf(os.Stderr, "manager exited with error: %v\n", err)
+		}
 	}()
-})
 
-var _ = AfterSuite(func() {
-	By("tearing down the test environment")
-	cancel()
-	err := testEnv.Stop()
-	Expect(err).NotTo(HaveOccurred())
-})
+	syncCtx, syncCancel := context.WithTimeout(suiteCtx, 15*time.Second)
+	defer syncCancel()
+	if !mgr.GetCache().WaitForCacheSync(syncCtx) {
+		return fmt.Errorf("timed out waiting for manager caches to sync")
+	}
+	return nil
+}
+
+func requireEnvTest(t *testing.T) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping envtest integration test in -short mode")
+	}
+	if envtestErr != nil {
+		t.Fatalf("envtest setup failed: %v", envtestErr)
+	}
+	if k8sClient == nil {
+		t.Fatal("envtest client not initialized")
+	}
+}
 
 func getFirstFoundEnvTestBinaryDir() string {
 	basePath := filepath.Join("..", "..", "bin", "k8s")
 	entries, err := os.ReadDir(basePath)
 	if err != nil {
-		logf.Log.Error(err, "Failed to read directory", "path", basePath)
 		return ""
 	}
 	for _, entry := range entries {

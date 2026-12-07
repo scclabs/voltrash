@@ -1,4 +1,16 @@
 {{- if .Values.podDisruptionBudget.enabled }}
+{{- $replicas := int .Values.replicas -}}
+{{- $maxUnavailable := .Values.podDisruptionBudget.maxUnavailable -}}
+{{- $minAvailable := .Values.podDisruptionBudget.minAvailable -}}
+{{- $hasMax := and (not (kindIs "invalid" $maxUnavailable)) (ne (toString $maxUnavailable) "") -}}
+{{- $hasMin := and (not (kindIs "invalid" $minAvailable)) (ne (toString $minAvailable) "") -}}
+{{- if gt $replicas 0 -}}
+  {{- if and $hasMax (not (kindIs "string" $maxUnavailable)) (le (int $maxUnavailable) 0) -}}
+    {{- fail "podDisruptionBudget with maxUnavailable<=0 blocks node drains" -}}
+  {{- else if and (not $hasMax) $hasMin (not (kindIs "string" $minAvailable)) (ge (int $minAvailable) $replicas) -}}
+    {{- fail "podDisruptionBudget with minAvailable>=replicas blocks node drains; increase replicas (with leaderElection=true), lower minAvailable, or disable podDisruptionBudget" -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -7,11 +19,9 @@ metadata:
   labels:
     {{- include "voltrash.labels" . | nindent 4 }}
 spec:
-  {{- $maxUnavailable := .Values.podDisruptionBudget.maxUnavailable }}
-  {{- $minAvailable := .Values.podDisruptionBudget.minAvailable }}
-  {{- if and (not (kindIs "invalid" $maxUnavailable)) (ne (toString $maxUnavailable) "") }}
+  {{- if $hasMax }}
   maxUnavailable: {{ if kindIs "string" $maxUnavailable }}{{ $maxUnavailable | quote }}{{ else }}{{ $maxUnavailable | int64 }}{{ end }}
-  {{- else if and (not (kindIs "invalid" $minAvailable)) (ne (toString $minAvailable) "") }}
+  {{- else if $hasMin }}
   minAvailable: {{ if kindIs "string" $minAvailable }}{{ $minAvailable | quote }}{{ else }}{{ $minAvailable | int64 }}{{ end }}
   {{- end }}
   selector:

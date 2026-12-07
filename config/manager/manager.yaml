@@ -31,26 +31,29 @@ spec:
         app.kubernetes.io/name: voltrash
     spec:
       securityContext:
-        # Projects are configured by default to adhere to the "restricted" Pod Security Standards.
-        # This ensures that deployments meet the highest security requirements for Kubernetes.
-        # For more details, see: https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted
         runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
-      - command:
-        - /manager
-        args:
+      - args:
           - --leader-elect
           - --health-probe-bind-address=:8081
           - --default-retention=168h
           - --max-retention=720h
           - --allow-purge=true
-        image: controller:latest
+        env:
+        - name: GOMEMLIMIT
+          value: "100MiB"
+        image: ghcr.io/scclabs/voltrash:latest
         name: manager
         ports:
         - containerPort: 8081
           name: health
+          protocol: TCP
+        - containerPort: 8443
+          name: https
           protocol: TCP
         securityContext:
           readOnlyRootFilesystem: true
@@ -61,23 +64,20 @@ spec:
         livenessProbe:
           httpGet:
             path: /healthz
-            port: 8081
+            port: health
           initialDelaySeconds: 15
           periodSeconds: 20
         readinessProbe:
           httpGet:
             path: /readyz
-            port: 8081
+            port: health
           initialDelaySeconds: 5
           periodSeconds: 10
         resources:
           limits:
-            cpu: 500m
             memory: 128Mi
           requests:
             cpu: 10m
             memory: 32Mi
-        volumeMounts: []
-      volumes: []
       serviceAccountName: controller-manager
-      terminationGracePeriodSeconds: 10
+      terminationGracePeriodSeconds: 30

@@ -2,7 +2,7 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "voltrash.fullname" . }}-metrics
+  name: {{ include "voltrash.suffixedName" (list . "-metrics") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "voltrash.labels" . | nindent 4 }}

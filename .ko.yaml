@@ -1,9 +1,0 @@
-defaultBaseImage: gcr.io/distroless/static:nonroot
-defaultPlatforms:
-- linux/amd64
-builds:
-- id: manager
-  dir: .
-  main: ./cmd
-  ldflags:
-  - -s -w

@@ -18,24 +18,28 @@ package cli
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"io"
+	"strings"
+
+	"github.com/spf13/pflag"
 )
 
-func (a *App) runVersion(opts GlobalOptions, args []string) error {
-	fs := flag.NewFlagSet(cmdVersion, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	bindGlobalFlags(fs, &opts)
+var versionScope = flagScope{kube: true, output: true}
 
-	pos, err := parseInterspersed(fs, args)
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+func (a *App) runVersion(opts GlobalOptions, args []string) error {
+	fs := newSubcommandFlagSet(cmdVersion, &opts, versionScope)
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, pflag.ErrHelp) {
 			return a.printVersionUsage()
 		}
 		return err
 	}
-	if len(pos) > 0 {
+	if err := validatePreParsedGlobalFlags(cmdVersion, opts, versionScope); err != nil {
+		return err
+	}
+	if pos := fs.Args(); len(pos) > 0 {
 		return fmt.Errorf("unexpected arguments for version: %v", pos)
 	}
 
@@ -44,7 +48,7 @@ func (a *App) runVersion(opts GlobalOptions, args []string) error {
 		ver.Version = "dev"
 	}
 
-	outFmt, err := normalizeOutput(opts.Output)
+	outFmt, err := normalizeOutput(opts.Output, false)
 	if err != nil {
 		return err
 	}
@@ -52,13 +56,20 @@ func (a *App) runVersion(opts GlobalOptions, args []string) error {
 	case outputJSON:
 		return writeJSON(a.Out, ver)
 	case outputYAML:
-		return writeYAMLValue(a.Out, a.scheme(), ver)
+		return writeYAML(a.Out, ver)
 	default:
-		if (ver.Commit == "" || ver.Commit == "none") && (ver.Date == "" || ver.Date == "unknown") {
+		var parts []string
+		if ver.Commit != "" && ver.Commit != "none" {
+			parts = append(parts, "commit: "+ver.Commit)
+		}
+		if ver.Date != "" && ver.Date != "unknown" {
+			parts = append(parts, "date: "+ver.Date)
+		}
+		if len(parts) == 0 {
 			_, err = fmt.Fprintf(a.Out, "kubectl-voltrash %s\n", ver.Version)
 			return err
 		}
-		_, err = fmt.Fprintf(a.Out, "kubectl-voltrash %s (commit: %s, date: %s)\n", ver.Version, ver.Commit, ver.Date)
+		_, err = fmt.Fprintf(a.Out, "kubectl-voltrash %s (%s)\n", ver.Version, strings.Join(parts, ", "))
 		return err
 	}
 }

@@ -20,48 +20,68 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"slices"
+	"sync"
 
+	"github.com/spf13/pflag"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
 	"github.com/scclabs/voltrash/internal/trash"
 )
 
+var listScope = flagScope{kube: true, namespace: true, allNS: true, output: true}
+
+type nsMeta struct {
+	uid      types.UID
+	deleting bool
+}
+
 func (a *App) runList(ctx context.Context, opts GlobalOptions, args []string) error {
 	var selectorRaw string
+	var claimFilter string
+	var scFilter string
+	var volumeFilter string
 	var orphans bool
+	var chunkSize int64 = defaultChunkSize
 
-	fs := flag.NewFlagSet(cmdList, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	bindGlobalFlags(fs, &opts)
-	fs.StringVar(&selectorRaw, "selector", "", "Label selector to filter resources")
-	fs.StringVar(&selectorRaw, "l", "", "Label selector to filter resources (shorthand)")
+	fs := newSubcommandFlagSet(cmdList, &opts, listScope)
+	fs.StringVarP(&selectorRaw, "selector", "l", "", "Label selector to filter resources")
+	fs.StringVar(&claimFilter, "claim", "", "Filter trashed volumes by original PVC name (server-side label)")
+	fs.StringVar(&scFilter, "storage-class", "", "Filter trashed volumes by StorageClass name (server-side label)")
+	fs.StringVar(&volumeFilter, "volume", "", "Filter trashed volumes by backing PV name (server-side label)")
 	fs.BoolVar(&orphans, "orphans", false, "List trashed PersistentVolumes that have no active authentic TrashedVolume")
+	fs.Int64Var(&chunkSize, flagChunkSize, defaultChunkSize, "Pagination chunk size for Kubernetes API list requests")
 
-	pos, err := parseInterspersed(fs, args)
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, pflag.ErrHelp) {
 			return a.printListUsage()
 		}
 		return err
 	}
-	if len(pos) > 0 {
+	if err := validatePreParsedGlobalFlags(cmdList, opts, listScope); err != nil {
+		return err
+	}
+	if pos := fs.Args(); len(pos) > 0 {
 		return fmt.Errorf("unexpected arguments for list: %v", pos)
 	}
-	outFmt, err := normalizeOutput(opts.Output)
+	if err := validateChunkSize(chunkSize); err != nil {
+		return err
+	}
+	outFmt, err := normalizeOutput(opts.Output, true)
 	if err != nil {
 		return err
 	}
 
-	var sel labels.Selector
+	sel := labels.NewSelector()
 	if selectorRaw != "" {
 		sel, err = labels.Parse(selectorRaw)
 		if err != nil {
@@ -69,185 +89,275 @@ func (a *App) runList(ctx context.Context, opts GlobalOptions, args []string) er
 		}
 	}
 
+	if orphans {
+		if claimFilter != "" || scFilter != "" || volumeFilter != "" {
+			return errors.New("--claim, --storage-class, and --volume cannot be used with --orphans")
+		}
+		c, _, err := a.getClient(opts)
+		if err != nil {
+			return err
+		}
+		return a.listOrphans(ctx, c, opts, sel, chunkSize, outFmt)
+	}
+
+	sel, err = addIndexedLabelFilter(sel, trash.LabelClaim, "--claim", claimFilter)
+	if err != nil {
+		return err
+	}
+	sel, err = addIndexedLabelFilter(sel, trash.LabelStorageClass, "--storage-class", scFilter)
+	if err != nil {
+		return err
+	}
+	sel, err = addIndexedLabelFilter(sel, trash.LabelVolume, "--volume", volumeFilter)
+	if err != nil {
+		return err
+	}
+
 	c, defaultNS, err := a.getClient(opts)
 	if err != nil {
 		return err
 	}
-	if orphans {
-		return a.listOrphans(ctx, c, opts, sel, outFmt)
+	return a.listTrashedVolumes(ctx, c, opts, defaultNS, sel, chunkSize, outFmt)
+}
+
+func addIndexedLabelFilter(sel labels.Selector, key, flagName, value string) (labels.Selector, error) {
+	if value == "" {
+		return sel, nil
 	}
-	return a.listTrashedVolumes(ctx, c, opts, defaultNS, sel, outFmt)
+	lv, ok := trash.LabelValue(value)
+	if !ok {
+		return nil, fmt.Errorf("invalid %s value %q for label filter", flagName, value)
+	}
+	req, err := labels.NewRequirement(key, selection.Equals, []string{lv})
+	if err != nil {
+		return nil, err
+	}
+	return sel.Add(*req), nil
 }
 
 func (a *App) listTrashedVolumes(
 	ctx context.Context,
-	c client.Client,
+	c Client,
 	opts GlobalOptions,
 	defaultNS string,
 	sel labels.Selector,
+	chunkSize int64,
 	outFmt string,
 ) error {
-	var listOpts []client.ListOption
 	ns := ""
 	if !opts.AllNamespaces {
 		ns = resolveNamespace(opts, defaultNS)
-		listOpts = append(listOpts, client.InNamespace(ns))
 	}
-	if sel != nil {
-		listOpts = append(listOpts, client.MatchingLabelsSelector{Selector: sel})
+	selStr := ""
+	if sel != nil && !sel.Empty() {
+		selStr = sel.String()
 	}
 
-	var tvList voltrashv1alpha1.TrashedVolumeList
-	if err := c.List(ctx, &tvList, listOpts...); err != nil {
-		return fmt.Errorf("list trashed volumes: %w", err)
+	var ptrs []*voltrashv1alpha1.TrashedVolume
+	var cont string
+	for {
+		page, err := c.ListTrashedVolumes(ctx, ns, metav1.ListOptions{
+			LabelSelector: selStr,
+			Limit:         chunkSize,
+			Continue:      cont,
+		})
+		if err != nil {
+			return fmt.Errorf("list trashed volumes: %w", err)
+		}
+		for i := range page.Items {
+			ptrs = append(ptrs, &page.Items[i])
+		}
+		if page.Continue == "" {
+			break
+		}
+		cont = page.Continue
 	}
-	slices.SortFunc(tvList.Items, func(x, y voltrashv1alpha1.TrashedVolume) int {
+
+	slices.SortFunc(ptrs, func(x, y *voltrashv1alpha1.TrashedVolume) int {
 		if d := cmp.Compare(x.Namespace, y.Namespace); d != 0 {
 			return d
 		}
 		return cmp.Compare(x.Name, y.Name)
 	})
 
-	tvList.APIVersion = voltrashv1alpha1.GroupVersion.String()
-	tvList.Kind = "TrashedVolumeList"
-	for i := range tvList.Items {
-		if tvList.Items[i].APIVersion == "" {
-			tvList.Items[i].APIVersion = voltrashv1alpha1.GroupVersion.String()
-		}
-		if tvList.Items[i].Kind == "" {
-			tvList.Items[i].Kind = "TrashedVolume"
-		}
-	}
-
 	switch outFmt {
-	case outputJSON:
-		return writeJSON(a.Out, &tvList)
-	case outputYAML:
-		return writeYAMLObject(a.Out, a.scheme(), &tvList)
+	case outputJSON, outputYAML:
+		tvList := voltrashv1alpha1.TrashedVolumeList{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: voltrashv1alpha1.GroupVersion.String(),
+				Kind:       "TrashedVolumeList",
+			},
+			Items: make([]voltrashv1alpha1.TrashedVolume, len(ptrs)),
+		}
+		for i, p := range ptrs {
+			tvList.Items[i] = *p
+			if tvList.Items[i].APIVersion == "" {
+				tvList.Items[i].APIVersion = voltrashv1alpha1.GroupVersion.String()
+			}
+			if tvList.Items[i].Kind == "" {
+				tvList.Items[i].Kind = "TrashedVolume"
+			}
+		}
+		if outFmt == outputJSON {
+			return writeJSON(a.Out, &tvList)
+		}
+		return writeYAML(a.Out, &tvList)
 	default:
-		return a.renderTrashedVolumeTable(tvList.Items, ns, opts.AllNamespaces, outFmt == outputWide)
+		return a.renderTrashedVolumeTable(ptrs, ns, opts.AllNamespaces, outFmt == outputWide)
 	}
 }
 
-func (a *App) renderTrashedVolumeTable(items []voltrashv1alpha1.TrashedVolume, ns string, allNS, wide bool) error {
+func formatTVRemaining(tv *voltrashv1alpha1.TrashedVolume, expireAt, now metav1.Time) string {
+	switch tv.Status.Phase {
+	case voltrashv1alpha1.TrashedVolumePhaseRestoring, voltrashv1alpha1.TrashedVolumePhaseRestoreConflict:
+		return "RESTORING"
+	}
+	if apimeta.IsStatusConditionTrue(tv.Status.Conditions, voltrashv1alpha1.ConditionTypeExpiryPaused) {
+		return "PAUSED"
+	}
+	return formatRemaining(expireAt.Time, now.Time)
+}
+
+func (a *App) renderTrashedVolumeTable(items []*voltrashv1alpha1.TrashedVolume, ns string, allNS, wide bool) error {
 	if len(items) == 0 {
 		if allNS {
-			_, err := fmt.Fprintln(a.Out, "No trashed volumes found.")
+			_, err := fmt.Fprintln(a.Err, "No trashed volumes found.")
 			return err
 		}
-		_, err := fmt.Fprintf(a.Out, "No trashed volumes found in namespace %s.\n", ns)
+		_, err := fmt.Fprintf(a.Err, "No trashed volumes found in namespace %s.\n", ns)
 		return err
 	}
 
-	now := a.now()
-	headers := make([]string, 0, 11)
+	now := metav1.NewTime(a.now())
+	tw := newTableWriter(a.Out)
+
+	cols := make([]string, 0, 11)
 	if allNS {
-		headers = append(headers, "NAMESPACE")
+		cols = append(cols, "NAMESPACE")
 	}
-	headers = append(headers, "NAME", "CLAIM", "CAPACITY", "STORAGECLASS", "PHASE", "REMAINING", "EXPIRES")
+	cols = append(cols, "NAME", "CLAIM", "CAPACITY", "STORAGECLASS", "PHASE", "REMAINING", "EXPIRES")
 	if wide {
-		headers = append(headers, "VOLUME", "TARGET", "MESSAGE")
+		cols = append(cols, "VOLUME", "TARGET", "MESSAGE")
+	}
+	if err := writeTableRow(tw, cols...); err != nil {
+		return err
 	}
 
-	rows := make([][]string, 0, len(items))
-	for i := range items {
-		tv := &items[i]
-		expireAt := tv.Spec.ExpireAt.Time
+	for _, tv := range items {
+		expireAt := tv.Spec.ExpireAt
 		if tv.Status.ExpireAt != nil && !tv.Status.ExpireAt.IsZero() {
-			expireAt = tv.Status.ExpireAt.Time
+			expireAt = *tv.Status.ExpireAt
 		}
-		row := make([]string, 0, len(headers))
+		cols = cols[:0]
 		if allNS {
-			row = append(row, tv.Namespace)
+			cols = append(cols, sanitizeTerminal(tv.Namespace))
 		}
-		row = append(row,
-			tv.Name,
+		cols = append(cols,
+			sanitizeTerminal(tv.Name),
 			valueOrDash(tv.Spec.ClaimName),
 			tv.Spec.Capacity.String(),
 			valueOrDash(tv.Spec.StorageClassName),
 			valueOrDash(string(tv.Status.Phase)),
-			formatRemaining(expireAt, now),
-			formatRFC3339(expireAt),
+			formatTVRemaining(tv, expireAt, now),
+			formatRFC3339(expireAt.Time),
 		)
 		if wide {
 			target := tv.Status.RestoreClaimName
 			if target == "" {
 				target = tv.Spec.RestoreClaimName
 			}
-			row = append(row, valueOrDash(tv.Spec.VolumeName), valueOrDash(target), tv.Status.Message)
+			cols = append(cols, valueOrDash(tv.Spec.VolumeName), valueOrDash(target), valueOrDash(tv.Status.Message))
 		}
-		rows = append(rows, row)
+		if err := writeTableRow(tw, cols...); err != nil {
+			return err
+		}
 	}
-	return writeTable(a.Out, headers, rows)
+	return tw.Flush()
 }
 
 func (a *App) listOrphans(
 	ctx context.Context,
-	c client.Client,
+	c Client,
 	opts GlobalOptions,
 	userSel labels.Selector,
+	chunkSize int64,
 	outFmt string,
 ) error {
-	req, err := labels.NewRequirement(trash.LabelTrash, selection.Equals, []string{trash.ValueTrue})
+	managedReq, err := labels.NewRequirement(trash.LabelManaged, selection.Equals, []string{trash.ValueTrue})
 	if err != nil {
 		return err
 	}
-	pvSel := labels.NewSelector().Add(*req)
-	if userSel != nil {
+	trashReq, err := labels.NewRequirement(trash.LabelTrash, selection.Equals, []string{trash.ValueTrue})
+	if err != nil {
+		return err
+	}
+	pvSel := labels.NewSelector().Add(*managedReq, *trashReq)
+	if userSel != nil && !userSel.Empty() {
 		reqs, _ := userSel.Requirements()
 		pvSel = pvSel.Add(reqs...)
 	}
 
-	var pvList corev1.PersistentVolumeList
-	if err := c.List(ctx, &pvList, client.MatchingLabelsSelector{Selector: pvSel}); err != nil {
+	// Fetch the first PV page first; if there are no trashed PVs, skip Namespace
+	// and TrashedVolume list requests completely.
+	firstPVPage, err := c.ListPVs(ctx, metav1.ListOptions{
+		LabelSelector: pvSel.String(),
+		Limit:         chunkSize,
+	})
+	if err != nil {
 		return fmt.Errorf("list trashed persistent volumes: %w", err)
 	}
 
-	orphans := []OrphanVolume{}
-	if len(pvList.Items) > 0 {
-		var nsList corev1.NamespaceList
-		if err := c.List(ctx, &nsList); err != nil {
-			return fmt.Errorf("list namespaces: %w", err)
-		}
-		nsByName := make(map[string]*corev1.Namespace, len(nsList.Items))
-		for i := range nsList.Items {
-			ns := &nsList.Items[i]
-			nsByName[ns.Name] = ns
-		}
+	filterNS := ""
+	if !opts.AllNamespaces && opts.Namespace != "" {
+		filterNS = opts.Namespace
+	}
 
-		var tvList voltrashv1alpha1.TrashedVolumeList
-		if err := c.List(ctx, &tvList); err != nil {
-			return fmt.Errorf("list trashed volumes: %w", err)
-		}
-		tvByKey := make(map[types.NamespacedName]*voltrashv1alpha1.TrashedVolume, len(tvList.Items))
-		for i := range tvList.Items {
-			tv := &tvList.Items[i]
-			tvByKey[types.NamespacedName{Namespace: tv.Namespace, Name: tv.Name}] = tv
+	orphans := []OrphanVolume{}
+	if len(firstPVPage.Items) > 0 || firstPVPage.Continue != "" {
+		nsByName, tvByKey, err := fetchOrphanReferenceMaps(ctx, c, filterNS, chunkSize)
+		if err != nil {
+			return err
 		}
 
 		now := a.now()
-		filterNS := ""
-		if !opts.AllNamespaces && opts.Namespace != "" {
-			filterNS = opts.Namespace
-		}
-		for i := range pvList.Items {
-			pv := &pvList.Items[i]
-			var origNS string
-			if pv.Spec.ClaimRef != nil {
-				origNS = pv.Spec.ClaimRef.Namespace
-			}
-			if filterNS != "" && origNS != filterNS {
-				continue
-			}
-			var tv *voltrashv1alpha1.TrashedVolume
-			if origNS != "" {
-				if tvName := pv.Annotations[trash.AnnotationTrashedVolume]; tvName != "" {
-					tv = tvByKey[types.NamespacedName{Namespace: origNS, Name: tvName}]
+		processPVPage := func(items []corev1.PersistentVolume) {
+			for i := range items {
+				pv := &items[i]
+				var origNS string
+				if pv.Spec.ClaimRef != nil {
+					origNS = pv.Spec.ClaimRef.Namespace
+				}
+				if filterNS != "" && origNS != filterNS {
+					continue
+				}
+				nsInfo, nsExists := nsByName[origNS]
+				var stv *slimTV
+				if origNS != "" {
+					if tvName := pv.Annotations[trash.AnnotationTrashedVolume]; tvName != "" {
+						if found, ok := tvByKey[types.NamespacedName{Namespace: origNS, Name: tvName}]; ok {
+							stv = &found
+						}
+					}
+				}
+				if reason, isOrphan := classifyOrphanPV(pv, nsInfo.uid, nsExists, nsInfo.deleting, stv); isOrphan {
+					orphans = append(orphans, buildOrphanVolume(pv, reason, now))
 				}
 			}
-			if reason, isOrphan := classifyOrphanPV(pv, nsByName[origNS], tv); isOrphan {
-				orphans = append(orphans, buildOrphanVolume(pv, reason, now))
+		}
+
+		processPVPage(firstPVPage.Items)
+		cont := firstPVPage.Continue
+		for cont != "" {
+			page, err := c.ListPVs(ctx, metav1.ListOptions{
+				LabelSelector: pvSel.String(),
+				Limit:         chunkSize,
+				Continue:      cont,
+			})
+			if err != nil {
+				return fmt.Errorf("list trashed persistent volumes: %w", err)
 			}
+			processPVPage(page.Items)
+			cont = page.Continue
 		}
 	}
 
@@ -269,29 +379,142 @@ func (a *App) listOrphans(
 			Items:      orphans,
 		})
 	case outputYAML:
-		return writeYAMLValue(a.Out, a.scheme(), OrphanVolumeList{
+		return writeYAML(a.Out, OrphanVolumeList{
 			APIVersion: voltrashv1alpha1.GroupVersion.String(),
 			Kind:       "OrphanVolumeList",
 			Items:      orphans,
 		})
 	default:
-		return a.renderOrphanTable(orphans, outFmt == outputWide)
+		return a.renderOrphanTable(orphans, filterNS, outFmt == outputWide)
 	}
 }
 
-func (a *App) renderOrphanTable(orphans []OrphanVolume, wide bool) error {
+func fetchOrphanReferenceMaps(
+	ctx context.Context,
+	c Client,
+	filterNS string,
+	chunkSize int64,
+) (map[string]nsMeta, map[types.NamespacedName]slimTV, error) {
+	childCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		nsByName map[string]nsMeta
+		tvByKey  map[types.NamespacedName]slimTV
+		nsErr    error
+		tvErr    error
+		wg       sync.WaitGroup
+	)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if filterNS != "" {
+			nsObj, err := c.GetNamespace(childCtx, filterNS)
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					nsByName = map[string]nsMeta{}
+					return
+				}
+				nsErr = fmt.Errorf("get namespace %s: %w", filterNS, err)
+				cancel()
+				return
+			}
+			nsByName = map[string]nsMeta{
+				nsObj.Name: {uid: nsObj.UID, deleting: !nsObj.DeletionTimestamp.IsZero()},
+			}
+			return
+		}
+		m := make(map[string]nsMeta)
+		var cont string
+		for {
+			page, err := c.ListNamespaceMeta(childCtx, metav1.ListOptions{
+				Limit:    chunkSize,
+				Continue: cont,
+			})
+			if err != nil {
+				nsErr = fmt.Errorf("list namespaces: %w", err)
+				cancel()
+				return
+			}
+			for i := range page.Items {
+				item := &page.Items[i]
+				m[item.Name] = nsMeta{
+					uid:      item.UID,
+					deleting: !item.DeletionTimestamp.IsZero(),
+				}
+			}
+			if page.Continue == "" {
+				break
+			}
+			cont = page.Continue
+		}
+		nsByName = m
+	}()
+
+	go func() {
+		defer wg.Done()
+		m := make(map[types.NamespacedName]slimTV)
+		var cont string
+		for {
+			page, err := c.ListTrashedVolumes(childCtx, filterNS, metav1.ListOptions{
+				Limit:    chunkSize,
+				Continue: cont,
+			})
+			if err != nil {
+				tvErr = fmt.Errorf("list trashed volumes: %w", err)
+				cancel()
+				return
+			}
+			for i := range page.Items {
+				tv := &page.Items[i]
+				m[types.NamespacedName{Namespace: tv.Namespace, Name: tv.Name}] = slimTV{
+					uid:        tv.UID,
+					volumeName: tv.Spec.VolumeName,
+					deleting:   !tv.DeletionTimestamp.IsZero(),
+				}
+			}
+			if page.Continue == "" {
+				break
+			}
+			cont = page.Continue
+		}
+		tvByKey = m
+	}()
+
+	wg.Wait()
+	if nsErr != nil {
+		return nil, nil, nsErr
+	}
+	if tvErr != nil {
+		return nil, nil, tvErr
+	}
+	return nsByName, tvByKey, nil
+}
+
+func (a *App) renderOrphanTable(orphans []OrphanVolume, filterNS string, wide bool) error {
 	if len(orphans) == 0 {
-		_, err := fmt.Fprintln(a.Out, "No orphan trashed volumes found.")
+		if filterNS != "" {
+			_, err := fmt.Fprintf(a.Err, "No orphan trashed volumes found in namespace %s.\n", filterNS)
+			return err
+		}
+		_, err := fmt.Fprintln(a.Err, "No orphan trashed volumes found.")
 		return err
 	}
-	headers := []string{"PV", "ORIG_NAMESPACE", "ORIG_CLAIM", "CAPACITY", "STORAGECLASS", "PHASE", "REMAINING", "EXPIRES", "REASON"}
+	tw := newTableWriter(a.Out)
+	cols := make([]string, 0, 12)
+	cols = append(cols, "PV", "ORIG_NAMESPACE", "ORIG_CLAIM", "CAPACITY", "STORAGECLASS", "PHASE", "REMAINING", "EXPIRES", "REASON")
 	if wide {
-		headers = append(headers, "TRASHED_AT", "TRASHED_VOLUME", "NAMESPACE_UID")
+		cols = append(cols, "TRASHED_AT", "TRASHED_VOLUME", "NAMESPACE_UID")
 	}
-	rows := make([][]string, 0, len(orphans))
-	for _, o := range orphans {
-		row := []string{
-			o.PV,
+	if err := writeTableRow(tw, cols...); err != nil {
+		return err
+	}
+	for i := range orphans {
+		o := &orphans[i]
+		cols = cols[:0]
+		cols = append(cols,
+			sanitizeTerminal(o.PV),
 			valueOrDash(o.OrigNamespace),
 			valueOrDash(o.OrigClaim),
 			valueOrDash(o.Capacity),
@@ -299,14 +522,16 @@ func (a *App) renderOrphanTable(orphans []OrphanVolume, wide bool) error {
 			valueOrDash(o.Phase),
 			o.Remaining,
 			o.Expires,
-			o.Reason,
-		}
+			sanitizeTerminal(o.Reason),
+		)
 		if wide {
-			row = append(row, valueOrDash(o.TrashedAt), valueOrDash(o.TrashedVolume), valueOrDash(o.NamespaceUID))
+			cols = append(cols, valueOrDash(o.TrashedAt), valueOrDash(o.TrashedVolume), valueOrDash(o.NamespaceUID))
 		}
-		rows = append(rows, row)
+		if err := writeTableRow(tw, cols...); err != nil {
+			return err
+		}
 	}
-	return writeTable(a.Out, headers, rows)
+	return tw.Flush()
 }
 
 func (a *App) printListUsage() error {
@@ -318,6 +543,10 @@ Usage:
 
 Flags:
   -l, --selector string      Label selector to filter resources
+      --claim string         Filter trashed volumes by original PVC name (server-side)
+      --storage-class string Filter trashed volumes by StorageClass name (server-side)
+      --volume string        Filter trashed volumes by backing PV name (server-side)
+      --chunk-size int       Pagination chunk size for API list calls (default 500)
       --orphans              List trashed PVs with no active authentic TrashedVolume (cluster-admin)
   -n, --namespace string     Kubernetes namespace (with --orphans, filters by ORIG_NAMESPACE)
   -A, --all-namespaces       List across all namespaces

@@ -20,41 +20,40 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"time"
 
+	"github.com/spf13/pflag"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/watch"
 
 	"github.com/scclabs/voltrash/internal/trash"
 )
+
+var hardDeleteScope = flagScope{kube: true, namespace: true}
 
 func (a *App) runHardDelete(ctx context.Context, opts GlobalOptions, args []string) error {
 	var timeout time.Duration
 	var yes bool
 
-	fs := flag.NewFlagSet(cmdHardDelete, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	bindGlobalFlags(fs, &opts)
+	fs := newSubcommandFlagSet(cmdHardDelete, &opts, hardDeleteScope)
 	fs.DurationVar(&timeout, flagTimeout, 30*time.Second, "Timeout waiting for voltrash to unmanage the backing PV")
-	fs.BoolVar(&yes, flagYes, false, "Skip interactive confirmation prompt")
-	fs.BoolVar(&yes, "y", false, "Skip interactive confirmation prompt (shorthand)")
+	fs.BoolVarP(&yes, flagYes, "y", false, "Skip interactive confirmation prompt")
 
-	pos, err := parseInterspersed(fs, args)
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, pflag.ErrHelp) {
 			return a.printHardDeleteUsage()
 		}
 		return err
 	}
-	if opts.AllNamespaces {
-		return errors.New("--all-namespaces is not supported for hard-delete")
+	if err := validatePreParsedGlobalFlags(cmdHardDelete, opts, hardDeleteScope); err != nil {
+		return err
 	}
+	pos := fs.Args()
 	if len(pos) != 1 {
 		return errors.New("hard-delete requires exactly one <pvc-name> argument")
 	}
@@ -69,44 +68,39 @@ func (a *App) runHardDelete(ctx context.Context, opts GlobalOptions, args []stri
 	ns := resolveNamespace(opts, defaultNS)
 	pvcName := pos[0]
 
-	pvc := &corev1.PersistentVolumeClaim{}
-	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: pvcName}, pvc); err != nil {
+	pvc, err := c.GetPVC(ctx, ns, pvcName)
+	if err != nil {
 		return fmt.Errorf("get persistentvolumeclaim %s/%s: %w", ns, pvcName, err)
 	}
 	if !pvc.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("persistentvolumeclaim %s/%s is already terminating", ns, pvcName)
 	}
 
-	if !yes {
-		capStr := dashPlaceholder
-		if q, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
-			capStr = q.String()
-		}
-		lines := []string{
-			"WARNING: Hard-deleting this PersistentVolumeClaim bypasses the voltrash recycle bin:",
-			fmt.Sprintf("  %s/%s  phase=%s  volume=%s  capacity=%s",
-				ns, pvcName, valueOrDash(string(pvc.Status.Phase)), valueOrDash(pvc.Spec.VolumeName), capStr),
-		}
-		if err := confirmPrompt(a.In, a.Err, lines, "Proceed with permanent hard-delete?"); err != nil {
-			return err
-		}
-	}
-
+	// Inspect the backing PV BEFORE prompting so permission errors fail early
+	// and Retain volumes are explicitly disclosed in the confirmation prompt.
 	pvName := pvc.Spec.VolumeName
-	if pvc.Status.Phase == corev1.ClaimBound && pvName != "" {
-		if err := a.unprotectBackingPV(ctx, c, pvc, pvName, timeout); err != nil {
+	pv, nativeUnmanagedRetain, expectedOrigPolicy, err := inspectBackingPVForHardDelete(ctx, c, ns, pvcName, pvName)
+	if err != nil {
+		return err
+	}
+
+	if !yes {
+		if err := a.confirmHardDelete(pvc, pv, pvName, nativeUnmanagedRetain, expectedOrigPolicy); err != nil {
+			return err
+		}
+	} else if nativeUnmanagedRetain || (pv != nil && expectedOrigPolicy == corev1.PersistentVolumeReclaimRetain) {
+		_, _ = fmt.Fprintf(a.Err, "NOTE: pv/%s has original reclaim policy Retain; underlying storage will be retained, not deleted.\n", pvName)
+	}
+
+	// Label the PVC with trash=skip (guarded by RV+UID so a Pending->Bound or
+	// delete+recreate race fails with 409 Conflict instead of bypassing safety).
+	if pvName != "" {
+		if err := a.unprotectBackingPV(ctx, c, pvc, pv, pvName, nativeUnmanagedRetain, expectedOrigPolicy, timeout); err != nil {
 			return err
 		}
 	}
 
-	var deleteOpts []client.DeleteOption
-	if pvc.UID != "" {
-		deleteOpts = append(deleteOpts, client.Preconditions{UID: new(pvc.UID)})
-	}
-	target := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: pvcName},
-	}
-	if err := c.Delete(ctx, target, deleteOpts...); err != nil {
+	if err := c.DeletePVC(ctx, ns, pvcName, buildHardDeleteOptions(pvc, pvName)); err != nil {
 		return fmt.Errorf("delete persistentvolumeclaim %s/%s: %w", ns, pvcName, err)
 	}
 
@@ -118,60 +112,155 @@ func (a *App) runHardDelete(ctx context.Context, opts GlobalOptions, args []stri
 	return err
 }
 
+func inspectBackingPVForHardDelete(
+	ctx context.Context,
+	c Client,
+	ns, pvcName, pvName string,
+) (*corev1.PersistentVolume, bool, corev1.PersistentVolumeReclaimPolicy, error) {
+	if pvName == "" {
+		return nil, false, "", nil
+	}
+	pvObj, pvErr := c.GetPV(ctx, pvName)
+	if pvErr != nil {
+		if apierrors.IsNotFound(pvErr) {
+			return nil, false, "", nil
+		}
+		if apierrors.IsForbidden(pvErr) {
+			return nil, false, "", fmt.Errorf(
+				"get persistentvolume %s: %w (hard-delete requires get/watch permission on PersistentVolume to verify safe unprotection; "+
+					"namespace-only fallback: kubectl -n %s label pvc %s %s=%s, wait for unprotection, then delete the PVC)",
+				pvName, pvErr, ns, pvcName, trash.LabelTrash, trash.ValueSkip)
+		}
+		return nil, false, "", fmt.Errorf("get persistentvolume %s: %w", pvName, pvErr)
+	}
+	managed := trash.IsManaged(pvObj.Labels)
+	nativeUnmanagedRetain := !managed &&
+		pvObj.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimRetain
+	expectedPolicy := pvObj.Spec.PersistentVolumeReclaimPolicy
+	if managed {
+		expectedPolicy = trash.OriginalReclaimPolicy(pvObj.Annotations)
+	}
+	return pvObj, nativeUnmanagedRetain, expectedPolicy, nil
+}
+
+func (a *App) confirmHardDelete(
+	pvc *corev1.PersistentVolumeClaim,
+	pv *corev1.PersistentVolume,
+	pvName string,
+	nativeUnmanagedRetain bool,
+	expectedOrigPolicy corev1.PersistentVolumeReclaimPolicy,
+) error {
+	capStr := dashPlaceholder
+	if q, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
+		capStr = q.String()
+	}
+	lines := []string{
+		"WARNING: Hard-deleting this PersistentVolumeClaim bypasses the voltrash recycle bin:",
+		fmt.Sprintf("  %s/%s  phase=%s  volume=%s  capacity=%s",
+			pvc.Namespace, pvc.Name, valueOrDash(string(pvc.Status.Phase)), valueOrDash(pvName), capStr),
+	}
+	if nativeUnmanagedRetain || (pv != nil && expectedOrigPolicy == corev1.PersistentVolumeReclaimRetain) {
+		lines = append(lines, fmt.Sprintf("  NOTE: pv/%s has original reclaim policy Retain; underlying storage will be retained, not deleted.", pvName))
+	}
+	return confirmPrompt(a.In, a.Err, lines, "Proceed with permanent hard-delete?")
+}
+
+func buildHardDeleteOptions(pvc *corev1.PersistentVolumeClaim, pvName string) metav1.DeleteOptions {
+	if pvc.UID == "" && (pvName != "" || pvc.ResourceVersion == "") {
+		return metav1.DeleteOptions{}
+	}
+	pre := &metav1.Preconditions{}
+	if pvc.UID != "" {
+		uid := pvc.UID
+		pre.UID = &uid
+	}
+	// When the PVC was unbound/Pending (no backing PV yet), lock RV as well
+	// so a concurrent Pending->Bound transition cannot bypass unprotection.
+	if pvName == "" && pvc.ResourceVersion != "" {
+		rv := pvc.ResourceVersion
+		pre.ResourceVersion = &rv
+	}
+	return metav1.DeleteOptions{Preconditions: pre}
+}
+
 func (a *App) unprotectBackingPV(
 	ctx context.Context,
-	c client.Client,
+	c Client,
 	pvc *corev1.PersistentVolumeClaim,
+	pv *corev1.PersistentVolume,
 	pvName string,
+	nativeUnmanagedRetain bool,
+	expectedOrigPolicy corev1.PersistentVolumeReclaimPolicy,
 	timeout time.Duration,
 ) error {
-	pv := &corev1.PersistentVolume{}
-	pvErr := c.Get(ctx, types.NamespacedName{Name: pvName}, pv)
-	if pvErr != nil && !apierrors.IsNotFound(pvErr) {
-		return fmt.Errorf("get persistentvolume %s: %w", pvName, pvErr)
-	}
-	pvExists := pvErr == nil
-	nativeUnmanagedRetain := pvExists &&
-		!trash.IsManaged(pv.Labels) &&
-		pv.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimRetain
-
 	if !trash.IsSkipped(pvc.Labels) {
-		patchBytes, err := json.Marshal(map[string]any{
-			"metadata": map[string]any{
-				"labels": map[string]string{
-					trash.LabelTrash: trash.ValueSkip,
-				},
+		metaPatch := map[string]any{
+			"labels": map[string]string{
+				trash.LabelTrash: trash.ValueSkip,
 			},
+		}
+		if pvc.ResourceVersion != "" {
+			metaPatch["resourceVersion"] = pvc.ResourceVersion
+		}
+		if pvc.UID != "" {
+			metaPatch["uid"] = string(pvc.UID)
+		}
+		patchBytes, err := json.Marshal(map[string]any{
+			jsonFieldMetadata: metaPatch,
 		})
 		if err != nil {
 			return err
 		}
-		target := &corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Namespace: pvc.Namespace, Name: pvc.Name},
-		}
-		if err := c.Patch(ctx, target, client.RawPatch(types.MergePatchType, patchBytes)); err != nil {
+		if _, err := c.PatchPVC(ctx, pvc.Namespace, pvc.Name, patchBytes); err != nil {
 			return fmt.Errorf("label persistentvolumeclaim %s/%s with %s=%s: %w",
 				pvc.Namespace, pvc.Name, trash.LabelTrash, trash.ValueSkip, err)
 		}
 	}
 
-	if !pvExists || nativeUnmanagedRetain {
+	if pv == nil || nativeUnmanagedRetain {
 		return nil
+	}
+
+	fieldSel := fields.OneTermEqualSelector("metadata.name", pvName).String()
+	isUnprotected := func(curPV *corev1.PersistentVolume) bool {
+		if trash.IsManaged(curPV.Labels) {
+			return false
+		}
+		return curPV.Spec.PersistentVolumeReclaimPolicy == expectedOrigPolicy
 	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	err := pollUntil(waitCtx, a.pollInterval(), func(pollCtx context.Context) (bool, error) {
-		curPV := &corev1.PersistentVolume{}
-		if err := c.Get(pollCtx, types.NamespacedName{Name: pvName}, curPV); err != nil {
-			if apierrors.IsNotFound(err) {
+	err := watchOrPoll(
+		waitCtx,
+		a.pollInterval(),
+		func(checkCtx context.Context) (bool, string, error) {
+			curPV, getErr := c.GetPV(checkCtx, pvName)
+			if apierrors.IsNotFound(getErr) {
+				return true, "", nil
+			}
+			if getErr != nil {
+				return false, "", getErr
+			}
+			return isUnprotected(curPV), curPV.ResourceVersion, nil
+		},
+		func(watchCtx context.Context, rv string) (watch.Interface, error) {
+			return c.WatchPV(watchCtx, metav1.ListOptions{
+				FieldSelector:   fieldSel,
+				ResourceVersion: rv,
+			})
+		},
+		func(ev watch.Event) (bool, error) {
+			if ev.Type == watch.Deleted {
 				return true, nil
 			}
-			return false, err
-		}
-		return !trash.IsManaged(curPV.Labels) &&
-			curPV.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain, nil
-	})
+			curPV, ok := ev.Object.(*corev1.PersistentVolume)
+			if !ok {
+				return false, nil
+			}
+			return isUnprotected(curPV), nil
+		},
+	)
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("timed out waiting for voltrash to unmanage pv/%s; pvc/%s was not deleted", pvName, pvc.Name)
 	}
@@ -182,8 +271,8 @@ func (a *App) printHardDeleteUsage() error {
 	const usage = `Safely opt a PersistentVolumeClaim out of voltrash and hard-delete it.
 
 Labels the PVC with voltrash.scclabs.dev/trash=skip, waits until the backing PV
-is unmanaged and no longer Retain (if managed), then deletes the PVC with a UID
-precondition.
+is unmanaged and restored to its original reclaim policy (if managed), then
+deletes the PVC with UID/ResourceVersion preconditions.
 
 Usage:
   kubectl voltrash hard-delete <pvc-name> [flags]

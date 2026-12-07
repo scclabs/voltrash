@@ -26,10 +26,9 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
-	k8sjson "k8s.io/apimachinery/pkg/runtime/serializer/json"
+	"sigs.k8s.io/yaml"
 )
 
 const (
@@ -41,19 +40,92 @@ const (
 	dashPlaceholder = "-"
 )
 
-func normalizeOutput(raw string) (string, error) {
+func normalizeOutput(raw string, allowWide bool) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", outputTable:
 		return outputTable, nil
 	case outputWide:
+		if !allowWide {
+			return "", fmt.Errorf("unsupported output format %q (expected table, json, or yaml)", raw)
+		}
 		return outputWide, nil
 	case outputJSON:
 		return outputJSON, nil
 	case outputYAML:
 		return outputYAML, nil
 	default:
-		return "", fmt.Errorf("unsupported output format %q (expected table, wide, json, or yaml)", raw)
+		if allowWide {
+			return "", fmt.Errorf("unsupported output format %q (expected table, wide, json, or yaml)", raw)
+		}
+		return "", fmt.Errorf("unsupported output format %q (expected table, json, or yaml)", raw)
 	}
+}
+
+// sanitizeTerminal replaces control characters (including ANSI ESC, CR, LF, TAB)
+// so untrusted cluster strings cannot break tabwriter alignment or spoof prompts.
+func sanitizeTerminal(s string) string {
+	if s == "" {
+		return ""
+	}
+	clean := true
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	const (
+		stateNormal = iota
+		stateEsc
+		stateCSI
+		stateOSC
+	)
+	var b strings.Builder
+	b.Grow(len(s))
+	state := stateNormal
+	for _, r := range s {
+		switch state {
+		case stateEsc:
+			switch r {
+			case '[':
+				state = stateCSI
+			case ']':
+				state = stateOSC
+			default:
+				state = stateNormal
+			}
+			continue
+		case stateCSI:
+			if r >= 0x40 && r <= 0x7e {
+				state = stateNormal
+			}
+			continue
+		case stateOSC:
+			switch r {
+			case 0x07:
+				state = stateNormal
+			case 0x1b:
+				state = stateEsc
+			}
+			continue
+		}
+		if r == 0x1b {
+			state = stateEsc
+			continue
+		}
+		if r == '\t' || r == '\n' || r == '\r' {
+			b.WriteByte(' ')
+			continue
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func formatRemaining(expireAt, now time.Time) string {
@@ -100,20 +172,26 @@ func valueOrDash(s string) string {
 	if s == "" {
 		return dashPlaceholder
 	}
-	return s
+	return sanitizeTerminal(s)
 }
 
-func writeTable(out io.Writer, headers []string, rows [][]string) error {
-	tw := tabwriter.NewWriter(out, 0, 8, 3, ' ', 0)
-	if _, err := fmt.Fprintln(tw, strings.Join(headers, "\t")); err != nil {
-		return err
-	}
-	for _, row := range rows {
-		if _, err := fmt.Fprintln(tw, strings.Join(row, "\t")); err != nil {
+func newTableWriter(out io.Writer) *tabwriter.Writer {
+	return tabwriter.NewWriter(out, 0, 8, 3, ' ', 0)
+}
+
+func writeTableRow(tw *tabwriter.Writer, cols ...string) error {
+	for i, c := range cols {
+		if i > 0 {
+			if _, err := tw.Write([]byte{'\t'}); err != nil {
+				return err
+			}
+		}
+		if _, err := io.WriteString(tw, c); err != nil {
 			return err
 		}
 	}
-	return tw.Flush()
+	_, err := tw.Write([]byte{'\n'})
+	return err
 }
 
 func writeJSON(out io.Writer, v any) error {
@@ -122,41 +200,26 @@ func writeJSON(out io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
-func writeYAMLObject(out io.Writer, scheme *runtime.Scheme, obj runtime.Object) error {
-	ser := k8sjson.NewSerializerWithOptions(k8sjson.DefaultMetaFactory, scheme, scheme, k8sjson.SerializerOptions{
-		Yaml:   true,
-		Pretty: true,
-	})
-	return ser.Encode(obj, out)
-}
-
-func writeYAMLValue(out io.Writer, scheme *runtime.Scheme, v any) error {
-	raw, err := json.Marshal(v)
+func writeYAML(out io.Writer, v any) error {
+	data, err := yaml.Marshal(v)
 	if err != nil {
 		return err
 	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return err
-	}
-	ser := k8sjson.NewSerializerWithOptions(k8sjson.DefaultMetaFactory, scheme, scheme, k8sjson.SerializerOptions{
-		Yaml:   true,
-		Pretty: true,
-	})
-	return ser.Encode(&unstructured.Unstructured{Object: m}, out)
+	_, err = out.Write(data)
+	return err
 }
 
 func confirmPrompt(in io.Reader, errOut io.Writer, warningLines []string, prompt string) error {
 	for _, line := range warningLines {
-		if _, err := fmt.Fprintln(errOut, line); err != nil {
+		if _, err := fmt.Fprintln(errOut, sanitizeTerminal(line)); err != nil {
 			return err
 		}
 	}
-	if _, err := fmt.Fprintf(errOut, "%s [y/N]: ", prompt); err != nil {
+	if _, err := fmt.Fprintf(errOut, "%s [y/N]: ", sanitizeTerminal(prompt)); err != nil {
 		return err
 	}
 	if in == nil {
-		return errors.New("aborted: confirmation requires interactive input (pass --yes/-y to skip prompt)")
+		return errors.New("aborted: confirmation requires input on stdin (pass --yes/-y to skip prompt)")
 	}
 	reader := bufio.NewReader(in)
 	line, err := reader.ReadString('\n')
@@ -168,7 +231,7 @@ func confirmPrompt(in io.Reader, errOut io.Writer, warningLines []string, prompt
 		return errors.New("aborted: no confirmation received on stdin (pass --yes/-y for non-interactive use)")
 	}
 	answer := strings.ToLower(trimmed)
-	if answer != "y" && answer != flagYes {
+	if answer != "y" && answer != "yes" {
 		return errors.New("aborted by user")
 	}
 	return nil

@@ -1,9 +1,9 @@
 // Package trash defines the metadata contract, naming rules, expiry parsing,
-// and retention lookup shared by the voltrash controllers.
+// metadata validation, orphan classification, and retention parsing shared by
+// the voltrash controllers, metrics collector, and kubectl-voltrash CLI.
 package trash
 
 import (
-	"context"
 	"fmt"
 	"math"
 	"strconv"
@@ -12,9 +12,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
@@ -30,6 +29,12 @@ const (
 	// DefaultExpiringSoonThreshold is the default lead time before expiry
 	// during which trashed volumes emit ExpiringSoon warnings and metrics.
 	DefaultExpiringSoonThreshold = 24 * time.Hour
+
+	// MaxRestoreMetadataEntries matches the CRD MaxProperties limit on
+	// spec.restoreLabels and spec.restoreAnnotations.
+	MaxRestoreMetadataEntries = 32
+	// MaxRestoreAnnotationValueLen matches the CRD value limit on spec.restoreAnnotations.
+	MaxRestoreAnnotationValueLen = 1024
 
 	// LabelManaged marks a PersistentVolume whose reclaim policy voltrash
 	// changed from Delete to Retain.
@@ -100,14 +105,74 @@ const (
 	// AnnotationRestoredFrom marks a PVC created by restoring a TrashedVolume.
 	AnnotationRestoredFrom = "voltrash.scclabs.dev/restored-from"
 
+	// AbandonedTrashedVolumeUID is the string form of AbandonedUID.
+	AbandonedTrashedVolumeUID = "00000000-0000-0000-0000-000000000000"
 	// AbandonedUID is a sentinel UID used for abandoned claimRefs or blocked
 	// TrashedVolume views that no live Kubernetes object can match.
-	AbandonedUID types.UID = "00000000-0000-0000-0000-000000000000"
+	AbandonedUID types.UID = AbandonedTrashedVolumeUID
 
 	dayDuration          = 24 * time.Hour
 	maxTrashedVolumeName = 63
 	uidSuffixLength      = 8
 )
+
+// OrphanReason classifies why a trashed PersistentVolume cannot be self-service restored.
+type OrphanReason string
+
+const (
+	// OrphanReasonNamespaceMissing indicates the original namespace no longer exists or is terminating.
+	OrphanReasonNamespaceMissing OrphanReason = "NamespaceMissing"
+	// OrphanReasonNamespaceRecreated indicates the namespace was deleted and recreated with a new UID.
+	OrphanReasonNamespaceRecreated OrphanReason = "NamespaceRecreated"
+	// OrphanReasonViewAbandoned indicates view creation was skipped or rejected (AbandonedUID).
+	OrphanReasonViewAbandoned OrphanReason = "ViewAbandoned"
+	// OrphanReasonViewMissing indicates the backing TrashedVolume is missing, terminating, or unbound.
+	OrphanReasonViewMissing OrphanReason = "ViewMissing"
+	// OrphanReasonViewMismatch indicates the existing TrashedVolume UID or volumeName does not match the PV.
+	OrphanReasonViewMismatch OrphanReason = "ViewMismatch"
+)
+
+// OrphanCheckInput supplies all PV, Namespace, and TrashedVolume fields needed
+// by ClassifyOrphan without allocating intermediate wrappers.
+type OrphanCheckInput struct {
+	PVName            string
+	PVPhase           corev1.PersistentVolumePhase
+	PVLabels          map[string]string
+	PVAnnotations     map[string]string
+	LiveNamespaceUID  types.UID
+	NamespaceExists   bool
+	NamespaceDeleting bool
+	LiveTVUID         types.UID
+	TVExists          bool
+	TVDeleting        bool
+	TVVolumeName      string
+}
+
+// ClassifyOrphan reports whether a PV is an orphaned trashed volume and the root cause.
+// Only managed, trashed, Released PVs are considered; non-qualifying PVs return ("", false).
+// Precedence preserves root cause: NamespaceMissing -> NamespaceRecreated -> ViewAbandoned -> ViewMissing -> ViewMismatch.
+func ClassifyOrphan(in OrphanCheckInput) (OrphanReason, bool) {
+	if !IsManaged(in.PVLabels) || !IsTrashed(in.PVLabels) || in.PVPhase != corev1.VolumeReleased {
+		return "", false
+	}
+	if !in.NamespaceExists || in.NamespaceDeleting {
+		return OrphanReasonNamespaceMissing, true
+	}
+	if origNSUID := types.UID(in.PVAnnotations[AnnotationNamespaceUID]); origNSUID == "" || in.LiveNamespaceUID != origNSUID {
+		return OrphanReasonNamespaceRecreated, true
+	}
+	tvUID := types.UID(in.PVAnnotations[AnnotationTrashedVolumeUID])
+	if tvUID == AbandonedUID {
+		return OrphanReasonViewAbandoned, true
+	}
+	if tvUID == "" || !in.TVExists || in.TVDeleting {
+		return OrphanReasonViewMissing, true
+	}
+	if in.LiveTVUID != tvUID || (in.TVVolumeName != "" && in.TVVolumeName != in.PVName) {
+		return OrphanReasonViewMismatch, true
+	}
+	return "", false
+}
 
 // IsManaged reports whether the labels mark a PersistentVolume as managed by voltrash.
 func IsManaged(labels map[string]string) bool {
@@ -124,12 +189,76 @@ func IsSkipped(labels map[string]string) bool {
 	return labels[LabelTrash] == ValueSkip
 }
 
+// FormatTime formats t in canonical UTC RFC3339 second precision, returning ""
+// when t is zero.
+func FormatTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Truncate(time.Second).Format(time.RFC3339)
+}
+
+// parseCanonicalRFC3339UTC parses exact "YYYY-MM-DDTHH:MM:SSZ" timestamps with
+// zero allocations. Returns false for any non-canonical layout so callers fall
+// back to time.Parse(time.RFC3339, raw).
+func parseCanonicalRFC3339UTC(s string) (time.Time, bool) {
+	if len(s) != 20 || s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' || s[19] != 'Z' {
+		return time.Time{}, false
+	}
+	y1, ok1 := parse2Digits(s[0], s[1])
+	y2, ok2 := parse2Digits(s[2], s[3])
+	mon, ok3 := parse2Digits(s[5], s[6])
+	day, ok4 := parse2Digits(s[8], s[9])
+	hr, ok5 := parse2Digits(s[11], s[12])
+	minVal, ok6 := parse2Digits(s[14], s[15])
+	sec, ok7 := parse2Digits(s[17], s[18])
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 {
+		return time.Time{}, false
+	}
+	year := y1*100 + y2
+	if mon < 1 || mon > 12 || day < 1 || hr > 23 || minVal > 59 || sec > 59 {
+		return time.Time{}, false
+	}
+	if day > daysInMonth(year, mon) {
+		return time.Time{}, false
+	}
+	return time.Date(year, time.Month(mon), day, hr, minVal, sec, 0, time.UTC), true
+}
+
+func parse2Digits(a, b byte) (int, bool) {
+	if a < '0' || a > '9' || b < '0' || b > '9' {
+		return 0, false
+	}
+	return int(a-'0')*10 + int(b-'0'), true
+}
+
+func daysInMonth(year, month int) int {
+	switch month {
+	case 1, 3, 5, 7, 8, 10, 12:
+		return 31
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if (year%4 == 0 && year%100 != 0) || year%400 == 0 {
+			return 29
+		}
+		return 28
+	default:
+		return 0
+	}
+}
+
 // TimeFromAnnotation parses an RFC3339 timestamp from annotations[key].
 func TimeFromAnnotation(annotations map[string]string, key string) (time.Time, bool) {
-	if raw := annotations[key]; raw != "" {
-		if t, err := time.Parse(time.RFC3339, raw); err == nil {
-			return t, true
-		}
+	raw := annotations[key]
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if t, ok := parseCanonicalRFC3339UTC(raw); ok {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
 	}
 	return time.Time{}, false
 }
@@ -142,6 +271,31 @@ func TrashedAtFrom(annotations map[string]string) (time.Time, bool) {
 // ExpireAtFrom parses the RFC3339 expiry timestamp from annotations.
 func ExpireAtFrom(annotations map[string]string) (time.Time, bool) {
 	return TimeFromAnnotation(annotations, AnnotationExpireAt)
+}
+
+// PVStorageBytes returns the non-negative storage capacity of pv in bytes.
+func PVStorageBytes(pv *corev1.PersistentVolume) int64 {
+	if pv == nil {
+		return 0
+	}
+	qty, ok := pv.Spec.Capacity[corev1.ResourceStorage]
+	if !ok {
+		return 0
+	}
+	v := qty.Value()
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+// LabelValue validates s as a non-empty Kubernetes label value and returns it
+// along with whether it is valid.
+func LabelValue(s string) (string, bool) {
+	if s == "" || len(validation.IsValidLabelValue(s)) > 0 {
+		return "", false
+	}
+	return s, true
 }
 
 // OriginalReclaimPolicy returns the saved reclaim policy from annotations,
@@ -187,7 +341,7 @@ func TrashedVolumeName(claimName string, claimUID types.UID) string {
 	if len(prefix) > maxPrefix {
 		prefix = prefix[:maxPrefix]
 	}
-	prefix = strings.TrimRight(strings.ToLower(prefix), "-.")
+	prefix = strings.Trim(strings.ToLower(prefix), "-.")
 	if prefix == "" {
 		prefix = "pvc"
 	}
@@ -260,71 +414,68 @@ func ParseNonNegativeDuration(raw string) (time.Duration, error) {
 	}
 }
 
-// ResolveRetentionFromAnnotations parses the Namespace retention annotation
-// from annotations, falling back to defaultRetention (or DefaultRetention when
-// defaultRetention <= 0). When the annotation is present but malformed, it also
-// returns the raw invalid value and parse error for diagnostics.
-func ResolveRetentionFromAnnotations(annotations map[string]string, defaultRetention time.Duration) (time.Duration, string, error) {
-	if defaultRetention <= 0 {
-		defaultRetention = DefaultRetention
-	}
-	raw := annotations[AnnotationRetention]
-	if raw == "" {
-		return defaultRetention, "", nil
-	}
-	d, err := ParseDuration(raw)
-	if err != nil {
-		return defaultRetention, raw, err
-	}
-	return d, "", nil
-}
-
-// RetentionFromAnnotations parses the Namespace retention annotation from
-// annotations, falling back to defaultRetention (or DefaultRetention when
-// defaultRetention <= 0).
-func RetentionFromAnnotations(annotations map[string]string, defaultRetention time.Duration) time.Duration {
-	d, _, _ := ResolveRetentionFromAnnotations(annotations, defaultRetention)
-	return d
-}
-
-// Retention returns how long a volume trashed in namespace ns is kept: the
-// Namespace's voltrash.scclabs.dev/retention annotation when valid and positive,
-// else defaultRetention (or DefaultRetention when defaultRetention <= 0). A
-// missing namespace yields the default.
-func Retention(ctx context.Context, c client.Reader, ns string, defaultRetention time.Duration) (time.Duration, error) {
-	if defaultRetention <= 0 {
-		defaultRetention = DefaultRetention
-	}
-	nsObj := &metav1.PartialObjectMetadata{
-		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
-	}
-	if err := c.Get(ctx, types.NamespacedName{Name: ns}, nsObj); err != nil {
-		return defaultRetention, client.IgnoreNotFound(err)
-	}
-	return RetentionFromAnnotations(nsObj.Annotations, defaultRetention), nil
-}
-
-var reservedMetadataPrefixes = [...]string{
-	"voltrash.scclabs.dev/",
-	"kubernetes.io/",
-	"k8s.io/",
-	"pv.kubernetes.io/",
-	"volume.kubernetes.io/",
-	"volume.beta.kubernetes.io/",
-}
-
 // IsReservedMetadataKey reports whether key is empty or uses a reserved
-// Kubernetes or voltrash prefix forbidden on tenant-supplied restore metadata.
+// Kubernetes or voltrash domain prefix forbidden on tenant-supplied restore metadata.
+// Standard user-facing app.kubernetes.io/* keys remain allowed.
 func IsReservedMetadataKey(key string) bool {
 	if key == "" {
 		return true
 	}
-	for _, prefix := range reservedMetadataPrefixes {
-		if strings.HasPrefix(key, prefix) {
-			return true
-		}
+	prefix, _, hasSlash := strings.Cut(key, "/")
+	if !hasSlash {
+		return false
+	}
+	p := strings.ToLower(prefix)
+	if p == "voltrash.scclabs.dev" || strings.HasSuffix(p, ".voltrash.scclabs.dev") {
+		return true
+	}
+	if p == "k8s.io" || strings.HasSuffix(p, ".k8s.io") {
+		return true
+	}
+	if p == "kubernetes.io" || (strings.HasSuffix(p, ".kubernetes.io") && p != "app.kubernetes.io") {
+		return true
 	}
 	return false
+}
+
+// ValidateRestoreLabels validates tenant-supplied spec.restoreLabels entries
+// against count, reserved-prefix, and Kubernetes label syntax constraints.
+func ValidateRestoreLabels(labels map[string]string) error {
+	if len(labels) > MaxRestoreMetadataEntries {
+		return fmt.Errorf("restoreLabels has %d entries; maximum is %d", len(labels), MaxRestoreMetadataEntries)
+	}
+	for k, v := range labels {
+		if IsReservedMetadataKey(k) {
+			return fmt.Errorf("restoreLabels key %q uses a reserved prefix", k)
+		}
+		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+			return fmt.Errorf("invalid restoreLabels key %q: %s", k, strings.Join(errs, "; "))
+		}
+		if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
+			return fmt.Errorf("invalid restoreLabels value for %q: %s", k, strings.Join(errs, "; "))
+		}
+	}
+	return nil
+}
+
+// ValidateRestoreAnnotations validates tenant-supplied spec.restoreAnnotations
+// entries against count, reserved-prefix, key syntax, and value size constraints.
+func ValidateRestoreAnnotations(annotations map[string]string) error {
+	if len(annotations) > MaxRestoreMetadataEntries {
+		return fmt.Errorf("restoreAnnotations has %d entries; maximum is %d", len(annotations), MaxRestoreMetadataEntries)
+	}
+	for k, v := range annotations {
+		if IsReservedMetadataKey(k) {
+			return fmt.Errorf("restoreAnnotations key %q uses a reserved prefix", k)
+		}
+		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+			return fmt.Errorf("invalid restoreAnnotations key %q: %s", k, strings.Join(errs, "; "))
+		}
+		if len(v) > MaxRestoreAnnotationValueLen {
+			return fmt.Errorf("restoreAnnotations value for %q exceeds %d bytes", k, MaxRestoreAnnotationValueLen)
+		}
+	}
+	return nil
 }
 
 // ParseRetentionAnnotation parses voltrash.scclabs.dev/retention from

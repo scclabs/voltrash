@@ -26,6 +26,10 @@ RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
 # Use distroless as minimal base image to package the manager binary
 # Refer to https://github.com/GoogleContainerTools/distroless for more details
 FROM gcr.io/distroless/static:nonroot
+LABEL org.opencontainers.image.title="voltrash" \
+      org.opencontainers.image.description="Kubernetes persistent volume recycle bin operator" \
+      org.opencontainers.image.source="https://github.com/scclabs/voltrash" \
+      org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /
 COPY --from=builder /workspace/manager .
 USER 65532:65532

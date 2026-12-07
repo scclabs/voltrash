@@ -1,27 +1,15 @@
 package trash
 
 import (
-	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
-
-func testScheme(t *testing.T) *runtime.Scheme {
-	t.Helper()
-	s := runtime.NewScheme()
-	if err := corev1.AddToScheme(s); err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
 
 func TestLabelHelpers(t *testing.T) {
 	if IsManaged(nil) || IsManaged(map[string]string{LabelManaged: "false"}) {
@@ -46,18 +34,29 @@ func TestLabelHelpers(t *testing.T) {
 	}
 }
 
-func TestTrashedAtFrom(t *testing.T) {
+func TestFormatAndTimeFromAnnotation(t *testing.T) {
 	want := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+
+	if got := FormatTime(time.Time{}); got != "" {
+		t.Errorf("FormatTime(zero) = %q, want empty", got)
+	}
+	if got := FormatTime(want.Add(750 * time.Millisecond)); got != "2026-11-01T08:00:00Z" {
+		t.Errorf("FormatTime() = %q, want 2026-11-01T08:00:00Z", got)
+	}
 
 	tests := []struct {
 		name        string
 		annotations map[string]string
 		wantOK      bool
+		want        time.Time
 	}{
-		{"valid RFC3339", map[string]string{AnnotationTrashedAt: want.Format(time.RFC3339)}, true},
-		{"missing", nil, false},
-		{"empty", map[string]string{AnnotationTrashedAt: ""}, false},
-		{"malformed", map[string]string{AnnotationTrashedAt: "not-a-time"}, false},
+		{"canonical UTC", map[string]string{AnnotationTrashedAt: want.Format(time.RFC3339)}, true, want},
+		{"offset RFC3339 fallback", map[string]string{AnnotationTrashedAt: "2026-11-01T16:00:00+08:00"}, true, want},
+		{"leap day valid", map[string]string{AnnotationTrashedAt: "2024-02-29T12:00:00Z"}, true, time.Date(2024, 2, 29, 12, 0, 0, 0, time.UTC)},
+		{"non-leap Feb 29 invalid", map[string]string{AnnotationTrashedAt: "2026-02-29T12:00:00Z"}, false, time.Time{}},
+		{"missing", nil, false, time.Time{}},
+		{"empty", map[string]string{AnnotationTrashedAt: ""}, false, time.Time{}},
+		{"malformed", map[string]string{AnnotationTrashedAt: "not-a-time"}, false, time.Time{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -65,36 +64,24 @@ func TestTrashedAtFrom(t *testing.T) {
 			if ok != tt.wantOK {
 				t.Fatalf("TrashedAtFrom() ok = %v, want %v", ok, tt.wantOK)
 			}
-			if ok && !got.Equal(want) {
-				t.Errorf("TrashedAtFrom() = %v, want %v", got, want)
+			if ok && !got.Equal(tt.want) {
+				t.Errorf("TrashedAtFrom() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+
+	if got, ok := ExpireAtFrom(map[string]string{AnnotationExpireAt: FormatTime(want)}); !ok || !got.Equal(want) {
+		t.Fatalf("ExpireAtFrom() = (%v, %v), want (%v, true)", got, ok, want)
 	}
 }
 
-func TestExpireAtFrom(t *testing.T) {
-	want := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
-
-	tests := []struct {
-		name        string
-		annotations map[string]string
-		wantOK      bool
-	}{
-		{"valid RFC3339", map[string]string{AnnotationExpireAt: want.Format(time.RFC3339)}, true},
-		{"missing", nil, false},
-		{"empty", map[string]string{AnnotationExpireAt: ""}, false},
-		{"malformed", map[string]string{AnnotationExpireAt: "not-a-time"}, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, ok := ExpireAtFrom(tt.annotations)
-			if ok != tt.wantOK {
-				t.Fatalf("ExpireAtFrom() ok = %v, want %v", ok, tt.wantOK)
-			}
-			if ok && !got.Equal(want) {
-				t.Errorf("ExpireAtFrom() = %v, want %v", got, want)
-			}
-		})
+func BenchmarkTimeFromAnnotation(b *testing.B) {
+	ann := map[string]string{AnnotationExpireAt: "2026-12-14T13:14:34Z"}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, ok := ExpireAtFrom(ann); !ok {
+			b.Fatal("expected valid timestamp")
+		}
 	}
 }
 
@@ -122,6 +109,12 @@ func TestTrashedVolumeName(t *testing.T) {
 			claimName: strings.Repeat("a", 53) + ".sub.domain",
 			claimUID:  "abcdef01-2345",
 			want:      strings.Repeat("a", 53) + "-abcdef01",
+		},
+		{
+			name:      "leading hyphen or dot trimmed",
+			claimName: "-.data.-",
+			claimUID:  "abcdef01",
+			want:      "data-abcdef01",
 		},
 		{
 			name:      "empty uid fallback",
@@ -161,6 +154,101 @@ func TestRestoreTarget(t *testing.T) {
 	}
 	if got := RestoreTarget("orig", "custom"); got != "custom" {
 		t.Errorf("RestoreTarget(orig, custom) = %q, want custom", got)
+	}
+}
+
+func TestPVStorageBytesAndLabelValue(t *testing.T) {
+	if got := PVStorageBytes(nil); got != 0 {
+		t.Errorf("PVStorageBytes(nil) = %d, want 0", got)
+	}
+	pv := &corev1.PersistentVolume{
+		Spec: corev1.PersistentVolumeSpec{
+			Capacity: corev1.ResourceList{
+				corev1.ResourceStorage: resource.MustParse("10Gi"),
+			},
+		},
+	}
+	if got := PVStorageBytes(pv); got != 10*1024*1024*1024 {
+		t.Errorf("PVStorageBytes(10Gi) = %d", got)
+	}
+	if v, ok := LabelValue("fast-ssd"); !ok || v != "fast-ssd" {
+		t.Errorf("LabelValue(fast-ssd) = (%q, %v)", v, ok)
+	}
+	if _, ok := LabelValue(""); ok {
+		t.Error("LabelValue('') should be false")
+	}
+	if _, ok := LabelValue("bad value with spaces"); ok {
+		t.Error("LabelValue with spaces should be false")
+	}
+}
+
+func TestClassifyOrphan(t *testing.T) {
+	base := func() OrphanCheckInput {
+		return OrphanCheckInput{
+			PVName:           "pv-1",
+			PVPhase:          corev1.VolumeReleased,
+			PVLabels:         map[string]string{LabelManaged: ValueTrue, LabelTrash: ValueTrue},
+			PVAnnotations:    map[string]string{AnnotationNamespaceUID: "ns-uid-1", AnnotationTrashedVolumeUID: "tv-uid-1"},
+			LiveNamespaceUID: "ns-uid-1",
+			NamespaceExists:  true,
+			LiveTVUID:        "tv-uid-1",
+			TVExists:         true,
+			TVVolumeName:     "pv-1",
+		}
+	}
+
+	if _, ok := ClassifyOrphan(base()); ok {
+		t.Fatal("healthy trashed PV should not be orphaned")
+	}
+
+	unmanaged := base()
+	delete(unmanaged.PVLabels, LabelManaged)
+	if _, ok := ClassifyOrphan(unmanaged); ok {
+		t.Fatal("unmanaged PV should not be orphaned")
+	}
+
+	bound := base()
+	bound.PVPhase = corev1.VolumeBound
+	if _, ok := ClassifyOrphan(bound); ok {
+		t.Fatal("Bound PV should not be orphaned")
+	}
+
+	nsMissing := base()
+	nsMissing.NamespaceExists = false
+	nsMissing.PVAnnotations[AnnotationTrashedVolumeUID] = AbandonedTrashedVolumeUID
+	if reason, ok := ClassifyOrphan(nsMissing); !ok || reason != OrphanReasonNamespaceMissing {
+		t.Fatalf("nsMissing = (%q, %v), want NamespaceMissing", reason, ok)
+	}
+
+	nsRecreated := base()
+	nsRecreated.LiveNamespaceUID = "ns-uid-2"
+	nsRecreated.PVAnnotations[AnnotationTrashedVolumeUID] = AbandonedTrashedVolumeUID
+	if reason, ok := ClassifyOrphan(nsRecreated); !ok || reason != OrphanReasonNamespaceRecreated {
+		t.Fatalf("nsRecreated = (%q, %v), want NamespaceRecreated", reason, ok)
+	}
+
+	abandoned := base()
+	abandoned.PVAnnotations[AnnotationTrashedVolumeUID] = AbandonedTrashedVolumeUID
+	if reason, ok := ClassifyOrphan(abandoned); !ok || reason != OrphanReasonViewAbandoned {
+		t.Fatalf("abandoned = (%q, %v), want ViewAbandoned", reason, ok)
+	}
+
+	emptyTVUID := base()
+	emptyTVUID.PVAnnotations[AnnotationTrashedVolumeUID] = ""
+	if reason, ok := ClassifyOrphan(emptyTVUID); !ok || reason != OrphanReasonViewMissing {
+		t.Fatalf("emptyTVUID = (%q, %v), want ViewMissing", reason, ok)
+	}
+
+	tvMissing := base()
+	tvMissing.TVExists = false
+	if reason, ok := ClassifyOrphan(tvMissing); !ok || reason != OrphanReasonViewMissing {
+		t.Fatalf("tvMissing = (%q, %v), want ViewMissing", reason, ok)
+	}
+
+	tvMismatch := base()
+	tvMismatch.LiveTVUID = "tv-uid-other"
+	if reason, ok := ClassifyOrphan(tvMismatch); !ok || reason != OrphanReasonViewMismatch {
+		t.Fatalf("tvMismatch = (%q, %v), want ViewMismatch", reason, ok)
 	}
 }
 
@@ -235,122 +323,25 @@ func TestParseNonNegativeDuration(t *testing.T) {
 	}
 }
 
-func TestResolveRetentionFromAnnotationsReportsInvalid(t *testing.T) {
-	d, bad, err := ResolveRetentionFromAnnotations(map[string]string{AnnotationRetention: "7days"}, 24*time.Hour)
-	if d != 24*time.Hour || bad != "7days" || err == nil {
-		t.Fatalf("ResolveRetentionFromAnnotations() = (%v, %q, %v), want (24h, 7days, non-nil err)", d, bad, err)
-	}
-}
-
-func TestRetention(t *testing.T) {
-	const fallback = 24 * time.Hour
-
-	tests := []struct {
-		name             string
-		objects          []client.Object
-		ns               string
-		defaultRetention time.Duration
-		want             time.Duration
-	}{
-		{
-			name: "namespace retention annotation with Go duration overrides default",
-			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-					Name:        "ns-demo",
-					Annotations: map[string]string{AnnotationRetention: "1h0m0s"},
-				}},
-			},
-			ns:               "ns-demo",
-			defaultRetention: fallback,
-			want:             time.Hour,
-		},
-		{
-			name: "namespace retention annotation with day unit overrides default",
-			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-					Name:        "ns-days",
-					Annotations: map[string]string{AnnotationRetention: "3d"},
-				}},
-			},
-			ns:               "ns-days",
-			defaultRetention: fallback,
-			want:             72 * time.Hour,
-		},
-		{
-			name: "namespace without retention annotation uses default",
-			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-plain"}},
-			},
-			ns:               "ns-plain",
-			defaultRetention: fallback,
-			want:             fallback,
-		},
-		{
-			name: "invalid namespace retention annotation falls back to default",
-			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-					Name:        "ns-bad",
-					Annotations: map[string]string{AnnotationRetention: "forever"},
-				}},
-			},
-			ns:               "ns-bad",
-			defaultRetention: fallback,
-			want:             fallback,
-		},
-		{
-			name: "non-positive namespace retention annotation falls back to default",
-			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-					Name:        "ns-neg",
-					Annotations: map[string]string{AnnotationRetention: "-2h"},
-				}},
-			},
-			ns:               "ns-neg",
-			defaultRetention: fallback,
-			want:             fallback,
-		},
-		{
-			name:             "missing namespace uses default",
-			objects:          nil,
-			ns:               "nowhere",
-			defaultRetention: fallback,
-			want:             fallback,
-		},
-		{
-			name:             "non-positive defaultRetention falls back to DefaultRetention",
-			objects:          nil,
-			ns:               "nowhere",
-			defaultRetention: 0,
-			want:             DefaultRetention,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(tt.objects...).Build()
-			got, err := Retention(context.Background(), c, tt.ns, tt.defaultRetention)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != tt.want {
-				t.Errorf("Retention() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestIsReservedMetadataKey(t *testing.T) {
+func TestIsReservedMetadataKeyAndValidateRestore(t *testing.T) {
 	tests := []struct {
 		key  string
 		want bool
 	}{
 		{"", true},
 		{"voltrash.scclabs.dev/trash", true},
-		{"voltrash.scclabs.dev/restored-from", true},
+		{"sub.voltrash.scclabs.dev/foo", true},
 		{"kubernetes.io/metadata.name", true},
 		{"k8s.io/foo", true},
+		{"storage.k8s.io/foo", true},
+		{"csi.storage.k8s.io/node-publish-secret-name", true},
 		{"pv.kubernetes.io/bind-completed", true},
 		{"volume.kubernetes.io/storage-provisioner", true},
 		{"volume.beta.kubernetes.io/storage-class", true},
+		{"beta.kubernetes.io/os", true},
+		{"alpha.kubernetes.io/foo", true},
+		{"node.kubernetes.io/instance-type", true},
+		{"topology.kubernetes.io/zone", true},
 		{"app.kubernetes.io/name", false},
 		{"app.kubernetes.io/managed-by", false},
 		{"team", false},
@@ -360,6 +351,33 @@ func TestIsReservedMetadataKey(t *testing.T) {
 		if got := IsReservedMetadataKey(tt.key); got != tt.want {
 			t.Errorf("IsReservedMetadataKey(%q) = %v, want %v", tt.key, got, tt.want)
 		}
+	}
+
+	if err := ValidateRestoreLabels(map[string]string{"app.kubernetes.io/name": "db", "env": "prod"}); err != nil {
+		t.Fatalf("ValidateRestoreLabels valid failed: %v", err)
+	}
+	if err := ValidateRestoreLabels(map[string]string{"storage.k8s.io/x": "1"}); err == nil {
+		t.Fatal("expected error for reserved label prefix")
+	}
+	if err := ValidateRestoreLabels(map[string]string{"env": "bad value with spaces"}); err == nil {
+		t.Fatal("expected error for invalid label value")
+	}
+	tooMany := make(map[string]string, MaxRestoreMetadataEntries+1)
+	for i := range MaxRestoreMetadataEntries + 1 {
+		tooMany[fmt.Sprintf("k-%d", i)] = "v"
+	}
+	if err := ValidateRestoreLabels(tooMany); err == nil {
+		t.Fatal("expected error for >32 restoreLabels")
+	}
+
+	if err := ValidateRestoreAnnotations(map[string]string{"example.com/note": "ok"}); err != nil {
+		t.Fatalf("ValidateRestoreAnnotations valid failed: %v", err)
+	}
+	if err := ValidateRestoreAnnotations(map[string]string{"beta.kubernetes.io/x": "1"}); err == nil {
+		t.Fatal("expected error for reserved annotation prefix")
+	}
+	if err := ValidateRestoreAnnotations(map[string]string{"example.com/big": strings.Repeat("a", MaxRestoreAnnotationValueLen+1)}); err == nil {
+		t.Fatal("expected error for oversized annotation value")
 	}
 }
 

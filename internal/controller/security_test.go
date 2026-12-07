@@ -60,7 +60,6 @@ func newSecurityClient(t *testing.T, objs ...client.Object) client.Client {
 	return fake.NewClientBuilder().
 		WithScheme(newSecurityScheme(t)).
 		WithStatusSubresource(&voltrashv1alpha1.TrashedVolume{}).
-		WithIndex(&corev1.PersistentVolume{}, IndexPVByClaim, IndexPVByClaimFunc).
 		WithIndex(&corev1.PersistentVolume{}, IndexPVByClaimNamespace, IndexPVByClaimNamespaceFunc).
 		WithIndex(&corev1.PersistentVolume{}, IndexPVByStorageClass, IndexPVByStorageClassFunc).
 		WithIndex(&corev1.PersistentVolume{}, IndexPVByTrashedNamespace, IndexPVByTrashedNamespaceFunc).
@@ -138,13 +137,18 @@ func TestSecurityBlocksCrossNamespaceRestoreHijack(t *testing.T) {
 		Now:              func() time.Time { return time.Unix(1700000100, 0).UTC() },
 	}
 
-	// Reconciling pv-victim triggered by forgedTV must not find or restore into ns-attacker.
+	// Cross-namespace forged TV must be dropped immediately by byTrashedVolume
+	// so attackers cannot trigger victim reconciles or bypass conflict backoff.
+	if reqs := r.byTrashedVolume(ctx, forgedTV); len(reqs) != 0 {
+		t.Fatalf("byTrashedVolume must drop cross-namespace forged TV, got %v", reqs)
+	}
+	// Reconciling pv-victim directly must not find or restore into ns-attacker.
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-victim"}}); err != nil {
 		t.Fatal(err)
 	}
-	// Also test reconcileRestore directly with the cross-namespace TV.
-	if _, err := r.reconcileRestore(ctx, pv, forgedTV); err != nil {
-		t.Fatal(err)
+	// Also test validateTrashedVolume directly with the cross-namespace TV.
+	if gotTV, _, _, err := r.validateTrashedVolume(ctx, pv, forgedTV, nil, false); err != nil || gotTV != nil {
+		t.Fatalf("validateTrashedVolume accepted cross-namespace TV: tv=%v err=%v", gotTV, err)
 	}
 
 	gotPVC := &corev1.PersistentVolumeClaim{}
@@ -346,9 +350,9 @@ func TestSecurityProtectBlocksCrossClaimVolumeSpoofing(t *testing.T) {
 
 	c := newSecurityClient(t, victimNS, attackerNS, pv, spoofPVC)
 	r := &ProtectReconciler{Client: c}
-	// Spoof PVC in ns-attacker must not match pv-victim via the PV claim index.
-	if matched := r.matchingBoundPVsForClaim(ctx, spoofPVC.Namespace, spoofPVC.Name, spoofPVC.UID); len(matched) != 0 {
-		t.Fatalf("spoof PVC matched PVs unexpectedly: %v", matched)
+	// Spoof PVC in ns-attacker must not match pv-victim even with matching VolumeName.
+	if pvName, matched := r.matchingBoundPVForSkipPVC(ctx, spoofPVC); matched {
+		t.Fatalf("spoof PVC matched PV unexpectedly: %q", pvName)
 	}
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-victim"}}); err != nil {
 		t.Fatal(err)
@@ -405,8 +409,8 @@ func TestCacheTransformsStripHeavyFieldsPreservingRequiredFields(t *testing.T) {
 		t.Fatal("Released PV required fields were lost during transform")
 	}
 
-	// Skip PVC metadata strips everything except Name/Namespace/UID/RV/DeletionTimestamp and trash=skip.
-	pvcMeta := &metav1.PartialObjectMetadata{
+	// Skip PVC keeps only Name/Namespace/UID/RV/DeletionTimestamp, trash=skip, and Spec.VolumeName.
+	pvcSkip := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pvc-skip",
 			Namespace: "ns-1",
@@ -418,14 +422,18 @@ func TestCacheTransformsStripHeavyFieldsPreservingRequiredFields(t *testing.T) {
 			},
 			Finalizers: []string{"kubernetes.io/pvc-protection"},
 		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			VolumeName:  "pv-1",
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+		},
 	}
-	if _, err := transformSkipPVC(pvcMeta); err != nil {
+	if _, err := transformSkipPVC(pvcSkip); err != nil {
 		t.Fatal(err)
 	}
-	if pvcMeta.Finalizers != nil || pvcMeta.Annotations != nil || pvcMeta.Labels["unrelated"] != "" {
-		t.Fatal("Skip PVC unused metadata was not stripped")
+	if pvcSkip.Finalizers != nil || pvcSkip.Annotations != nil || pvcSkip.Labels["unrelated"] != "" || len(pvcSkip.Spec.AccessModes) != 0 {
+		t.Fatal("Skip PVC unused metadata/spec was not stripped")
 	}
-	if pvcMeta.UID != "pvc-uid-skip" || !trash.IsSkipped(pvcMeta.Labels) {
+	if pvcSkip.UID != "pvc-uid-skip" || !trash.IsSkipped(pvcSkip.Labels) || pvcSkip.Spec.VolumeName != "pv-1" {
 		t.Fatal("Skip PVC required fields were lost during transform")
 	}
 
@@ -445,7 +453,7 @@ func TestCacheTransformsStripHeavyFieldsPreservingRequiredFields(t *testing.T) {
 			},
 		},
 	}
-	if _, err := transformNamespace(nsMeta); err != nil {
+	if _, err := newNamespaceTransform(nil)(nsMeta); err != nil {
 		t.Fatal(err)
 	}
 	if nsMeta.Annotations["foo"] != "" || nsMeta.Annotations[corev1.LastAppliedConfigAnnotation] != "" || nsMeta.Labels["team"] != "" {
@@ -515,15 +523,31 @@ func TestCacheTransformsStripHeavyFieldsPreservingRequiredFields(t *testing.T) {
 		t.Fatal("StorageClass required fields were lost during transform")
 	}
 
-	// TrashedVolume transform strips user annotations/labels/finalizers to block memory bloat DoS.
+	// TrashedVolume transform strips user annotations/labels/finalizers AND up to 55KB
+	// spec.restoreLabels/restoreAnnotations & display-only spec fields to block OOM DoS.
 	tv := makeTrashedVolume(1, false)
 	tv.Labels = map[string]string{"junk": "label"}
 	tv.Annotations = map[string]string{"huge": strings.Repeat("x", 1024)}
+	tv.Spec.RestoreLabels = map[string]string{"team": "core"}
+	tv.Spec.RestoreAnnotations = map[string]string{"blob": strings.Repeat("y", 1024)}
 	if _, err := transformTrashedVolume(tv); err != nil {
 		t.Fatal(err)
 	}
-	if tv.Labels != nil || tv.Annotations != nil || tv.Spec.VolumeName != "pv-00001" {
-		t.Fatal("TrashedVolume transform failed to strip metadata or lost spec")
+	if tv.Labels != nil || tv.Annotations != nil || tv.Spec.RestoreLabels != nil || tv.Spec.RestoreAnnotations != nil || tv.Spec.StorageClassName != "" || tv.Spec.VolumeName != "pv-00001" {
+		t.Fatal("TrashedVolume transform failed to strip metadata/restoreMaps or lost core spec")
+	}
+
+	// Scope-aware PV transform strips out-of-scope unmanaged PVs to bare skeletons.
+	outOfScopePV := makeRealisticPV(9)
+	outOfScopePV.Labels = nil
+	outOfScopePV.Annotations = nil
+	outOfScopePV.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimDelete
+	outOfScopePV.Spec.StorageClassName = "scratch"
+	if _, err := newPVTransform(cacheConfig{excludeStorageClasses: map[string]struct{}{"scratch": {}}})(outOfScopePV); err != nil {
+		t.Fatal(err)
+	}
+	if outOfScopePV.Spec.ClaimRef != nil || outOfScopePV.Spec.StorageClassName != "" {
+		t.Fatal("Out-of-scope unmanaged PV was not stripped to bare skeleton")
 	}
 }
 
@@ -1231,5 +1255,155 @@ func TestSecurityExtendCannotShortenOrExceedMaxRetention(t *testing.T) {
 	}
 	if exp, _ := trash.ExpireAtFrom(gotPV.Annotations); !exp.Equal(validExt.Time) {
 		t.Fatalf("PV expire-at was shortened after clearing extendUntil: got %v, want %v", exp, validExt.Time)
+	}
+}
+
+func TestBugFixProtectPredicateDropsSelfUnmanageTransition(t *testing.T) {
+	r := &ProtectReconciler{}
+	oldPV := newBoundPV("pv-1", "ns-a", "c-1", "fast", true)
+	oldPV.ResourceVersion = "10"
+	newPV := newBoundPV("pv-1", "ns-a", "c-1", "fast", false)
+	newPV.ResourceVersion = "11"
+
+	if r.pvUpdatePredicate(oldPV, newPV) {
+		t.Fatal("pvUpdatePredicate must drop self-triggered managed->unmanaged transition to avoid hard-delete race")
+	}
+
+	// Unrelated metadata update on already-unmanaged Bound Delete PV (e.g. inside trash=skip NS) is also dropped.
+	sameNew := newPV.DeepCopy()
+	sameNew.ResourceVersion = "12"
+	if r.pvUpdatePredicate(newPV, sameNew) {
+		t.Fatal("pvUpdatePredicate must drop unrelated updates where protect fields did not change")
+	}
+
+	// Legitimate transition from Pending/Available -> Bound still passes.
+	pendingPV := newPV.DeepCopy()
+	pendingPV.Status.Phase = corev1.VolumeAvailable
+	pendingPV.ResourceVersion = "9"
+	if !r.pvUpdatePredicate(pendingPV, newPV) {
+		t.Fatal("pvUpdatePredicate must allow newly Bound Delete PV")
+	}
+}
+
+func TestBugFixExecuteRestoreValidatesMetadataAndPreservesClaimRefUID(t *testing.T) {
+	ctx := context.Background()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-demo", UID: "uid-demo"}}
+	tvName := trash.TrashedVolumeName("data", "claim-1")
+	pv := newTrashedPV("pv-meta", "ns-demo", "uid-demo", "data", "claim-1", tvName, "tv-uid-1")
+	tv := &voltrashv1alpha1.TrashedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: tvName, Namespace: "ns-demo", UID: "tv-uid-1", Generation: 2},
+		Spec: voltrashv1alpha1.TrashedVolumeSpec{
+			ClaimName:        "data",
+			VolumeName:       "pv-meta",
+			Capacity:         resource.MustParse("10Gi"),
+			StorageClassName: "standard",
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			TrashedAt:        metav1.NewTime(time.Unix(1700000000, 0).UTC()),
+			ExpireAt:         metav1.NewTime(time.Unix(1700604800, 0).UTC()),
+			Restore:          true,
+			RestoreLabels:    map[string]string{"env": "invalid value with spaces"},
+		},
+	}
+
+	c := newSecurityClient(t, ns, pv, tv)
+	rec := events.NewFakeRecorder(10)
+	r := &TrashReconciler{
+		Client:    c,
+		APIReader: c,
+		Recorder:  rec,
+		Now:       func() time.Time { return time.Unix(1700000100, 0).UTC() },
+	}
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-meta"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotTV := &voltrashv1alpha1.TrashedVolume{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "ns-demo", Name: tvName}, gotTV); err != nil {
+		t.Fatal(err)
+	}
+	if gotTV.Status.Phase != voltrashv1alpha1.TrashedVolumePhaseRestoreInvalid {
+		t.Fatalf("Phase = %q, want RestoreInvalid", gotTV.Status.Phase)
+	}
+	gotPV := &corev1.PersistentVolume{}
+	if err := c.Get(ctx, types.NamespacedName{Name: "pv-meta"}, gotPV); err != nil {
+		t.Fatal(err)
+	}
+	if gotPV.Spec.ClaimRef.UID != "claim-1" {
+		t.Fatalf("ClaimRef.UID was unlocked on invalid restoreLabels: got %q", gotPV.Spec.ClaimRef.UID)
+	}
+}
+
+func TestBugFixRecordConflictMapFullReturnsMaxBackoff(t *testing.T) {
+	r := &TrashReconciler{
+		conflicts: make(map[string]conflictState, maxTrackedConflicts),
+	}
+	for i := range maxTrackedConflicts {
+		r.conflicts[strings.Repeat("p", 1)+string(rune(i))] = conflictState{target: "x", attempts: 1}
+	}
+	// Force exact len == maxTrackedConflicts cleanly.
+	r.conflicts = make(map[string]conflictState, maxTrackedConflicts)
+	for i := range maxTrackedConflicts {
+		r.conflicts[string(types.UID("pv-"))+time.Duration(i).String()] = conflictState{target: "x", attempts: 1}
+	}
+	delay, first := r.recordConflict("pv-overflow", "target", true)
+	wantMax := conflictBackoffSchedule[len(conflictBackoffSchedule)-1]
+	if delay != wantMax || first {
+		t.Fatalf("recordConflict when map full = (%v, %v), want (%v, false)", delay, first, wantMax)
+	}
+}
+
+func TestBugFixExtendStillRunsUnderPurgeDisabledAndJitterSpreads(t *testing.T) {
+	ctx := context.Background()
+	trashedAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	initialExpire := trashedAt.Add(24 * time.Hour)
+	extendedExpire := trashedAt.Add(48 * time.Hour)
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-demo", UID: "uid-demo"}}
+	tvName := trash.TrashedVolumeName("data", "claim-pe")
+	pv := newTrashedPV("pv-pe", "ns-demo", "uid-demo", "data", "claim-pe", tvName, "tv-pe-uid")
+	pv.Annotations[trash.AnnotationTrashedAt] = trashedAt.Format(time.RFC3339)
+	pv.Annotations[trash.AnnotationExpireAt] = initialExpire.Format(time.RFC3339)
+
+	ext := metav1.NewTime(extendedExpire)
+	tv := &voltrashv1alpha1.TrashedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: tvName, Namespace: "ns-demo", UID: "tv-pe-uid", Generation: 3},
+		Spec: voltrashv1alpha1.TrashedVolumeSpec{
+			ClaimName:        "data",
+			VolumeName:       "pv-pe",
+			Capacity:         resource.MustParse("10Gi"),
+			StorageClassName: "standard",
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			TrashedAt:        metav1.NewTime(trashedAt),
+			ExpireAt:         metav1.NewTime(initialExpire),
+			Purge:            true,
+			ExtendUntil:      &ext,
+		},
+	}
+
+	c := newSecurityClient(t, ns, pv, tv)
+	r := &TrashReconciler{
+		Client:           c,
+		AllowPurge:       false,
+		DefaultRetention: 24 * time.Hour,
+		MaxRetention:     72 * time.Hour,
+		ExpiryJitter:     2 * time.Minute,
+		Recorder:         events.NewFakeRecorder(10),
+		Now:              func() time.Time { return trashedAt.Add(time.Hour) },
+	}
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-pe"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotPV := &corev1.PersistentVolume{}
+	if err := c.Get(ctx, types.NamespacedName{Name: "pv-pe"}, gotPV); err != nil {
+		t.Fatal(err)
+	}
+	if exp, _ := trash.ExpireAtFrom(gotPV.Annotations); !exp.Equal(extendedExpire) {
+		t.Fatalf("extendUntil ignored under PurgeDisabled: expire-at = %v, want %v", exp, extendedExpire)
+	}
+	baseWait := extendedExpire.Sub(trashedAt.Add(time.Hour))
+	if res.RequeueAfter < baseWait || res.RequeueAfter >= baseWait+2*time.Minute {
+		t.Fatalf("jittered RequeueAfter = %v, want in [%v, %v)", res.RequeueAfter, baseWait, baseWait+2*time.Minute)
 	}
 }

@@ -17,10 +17,4 @@ resources:
   kind: TrashedVolume
   path: github.com/scclabs/voltrash/api/v1alpha1
   version: v1alpha1
-- controller: true
-  core: true
-  group: core
-  kind: PersistentVolumeClaim
-  path: k8s.io/api/core/v1
-  version: v1
 version: "3"

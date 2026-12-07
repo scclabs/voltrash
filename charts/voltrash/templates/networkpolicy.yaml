@@ -12,6 +12,9 @@ spec:
       {{- include "voltrash.selectorLabels" . | nindent 6 }}
   policyTypes:
     - Ingress
+    {{- if .Values.networkPolicy.egress }}
+    - Egress
+    {{- end }}
   {{- if .Values.metrics.enabled }}
   ingress:
     - from:
@@ -21,11 +24,19 @@ spec:
         - namespaceSelector:
             matchLabels:
               metrics: enabled
+          {{- with .Values.networkPolicy.metricsIngressPodSelector }}
+          podSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
         {{- end }}
       ports:
         - port: {{ include "voltrash.metricsPort" . }}
           protocol: TCP
   {{- else }}
   ingress: []
+  {{- end }}
+  {{- with .Values.networkPolicy.egress }}
+  egress:
+    {{- toYaml . | nindent 4 }}
   {{- end }}
 {{- end }}

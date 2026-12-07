@@ -18,19 +18,28 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"k8s.io/apimachinery/pkg/watch"
 
 	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
 	"github.com/scclabs/voltrash/internal/trash"
@@ -38,37 +47,550 @@ import (
 
 var fixedNow = time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
+type fakeHooks struct {
+	getPV       func(name string) (*corev1.PersistentVolume, error)
+	createPVC   func(ns string, pvc *corev1.PersistentVolumeClaim) error
+	patchPV     func(name string, patch []byte) error
+	patchPVC    func(ns, name string, patch []byte) error
+	deletePVC   func(ns, name string, opts metav1.DeleteOptions) error
+	patchTV     func(ns, name string, patch []byte) error
+	disableW    bool
+	countListPV int
+	countListNS int
+	countListTV int
+	countGetNS  int
+	countGetTV  int
+}
+
+type watchSub struct {
+	fw       *watch.FakeWatcher
+	ns       string
+	nameOnly string
+}
+
+type fakeClient struct {
+	mu       sync.RWMutex
+	rvSeq    int64
+	pvs      map[string]*corev1.PersistentVolume
+	pvcs     map[types.NamespacedName]*corev1.PersistentVolumeClaim
+	nss      map[string]*corev1.Namespace
+	tvs      map[types.NamespacedName]*voltrashv1alpha1.TrashedVolume
+	hooks    fakeHooks
+	pvWatch  []*watchSub
+	pvcWatch []*watchSub
+	tvWatch  []*watchSub
+}
+
+func newFakeClient(hooks fakeHooks, objs ...runtime.Object) *fakeClient {
+	fc := &fakeClient{
+		rvSeq: 100,
+		pvs:   make(map[string]*corev1.PersistentVolume),
+		pvcs:  make(map[types.NamespacedName]*corev1.PersistentVolumeClaim),
+		nss:   make(map[string]*corev1.Namespace),
+		tvs:   make(map[types.NamespacedName]*voltrashv1alpha1.TrashedVolume),
+		hooks: hooks,
+	}
+	for _, raw := range objs {
+		switch o := raw.(type) {
+		case *corev1.PersistentVolume:
+			cp := o.DeepCopy()
+			if cp.ResourceVersion == "" {
+				cp.ResourceVersion = fc.nextRVLocked()
+			}
+			fc.pvs[cp.Name] = cp
+		case *corev1.PersistentVolumeClaim:
+			cp := o.DeepCopy()
+			if cp.ResourceVersion == "" {
+				cp.ResourceVersion = fc.nextRVLocked()
+			}
+			fc.pvcs[types.NamespacedName{Namespace: cp.Namespace, Name: cp.Name}] = cp
+		case *corev1.Namespace:
+			cp := o.DeepCopy()
+			if cp.ResourceVersion == "" {
+				cp.ResourceVersion = fc.nextRVLocked()
+			}
+			fc.nss[cp.Name] = cp
+		case *voltrashv1alpha1.TrashedVolume:
+			cp := o.DeepCopy()
+			if cp.ResourceVersion == "" {
+				cp.ResourceVersion = fc.nextRVLocked()
+			}
+			fc.tvs[types.NamespacedName{Namespace: cp.Namespace, Name: cp.Name}] = cp
+		default:
+			panic(fmt.Sprintf("unsupported fake object type %T", raw))
+		}
+	}
+	return fc
+}
+
+func (fc *fakeClient) nextRVLocked() string {
+	fc.rvSeq++
+	return strconv.FormatInt(fc.rvSeq, 10)
+}
+
+func (fc *fakeClient) broadcastLocked(subs []*watchSub, evType watch.EventType, ns, name string, obj runtime.Object) {
+	for _, sub := range subs {
+		if sub.ns != "" && sub.ns != ns {
+			continue
+		}
+		if sub.nameOnly != "" && sub.nameOnly != name {
+			continue
+		}
+		if !sub.fw.IsStopped() {
+			sub.fw.Action(evType, obj.DeepCopyObject())
+		}
+	}
+}
+
+func parseNameFieldSelector(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	sel, err := fields.ParseSelector(raw)
+	if err != nil {
+		return ""
+	}
+	if v, ok := sel.RequiresExactMatch("metadata.name"); ok {
+		return v
+	}
+	return ""
+}
+
+func applyMergePatchJSON(orig any, patchBytes []byte, out any) (specChanged bool, err error) {
+	origBytes, err := json.Marshal(orig)
+	if err != nil {
+		return false, err
+	}
+	var baseMap map[string]any
+	if err := json.Unmarshal(origBytes, &baseMap); err != nil {
+		return false, err
+	}
+	var patchMap map[string]any
+	if err := json.Unmarshal(patchBytes, &patchMap); err != nil {
+		return false, err
+	}
+
+	if metaPatch, ok := patchMap["metadata"].(map[string]any); ok {
+		baseMeta, _ := baseMap["metadata"].(map[string]any)
+		if rv, ok := metaPatch["resourceVersion"].(string); ok && rv != "" {
+			if curRV, _ := baseMeta["resourceVersion"].(string); curRV != "" && curRV != rv {
+				return false, apierrors.NewConflict(schema.GroupResource{Resource: "object"}, "", errors.New("resourceVersion mismatch"))
+			}
+		}
+		if uid, ok := metaPatch["uid"].(string); ok && uid != "" {
+			if curUID, _ := baseMeta["uid"].(string); curUID != "" && curUID != uid {
+				return false, apierrors.NewConflict(schema.GroupResource{Resource: "object"}, "", errors.New("uid mismatch"))
+			}
+		}
+	}
+
+	if _, hasSpec := patchMap["spec"]; hasSpec {
+		specChanged = true
+	}
+	merged := mergePatchMaps(baseMap, patchMap)
+	mergedBytes, err := json.Marshal(merged)
+	if err != nil {
+		return false, err
+	}
+	if err := json.Unmarshal(mergedBytes, out); err != nil {
+		return false, err
+	}
+	return specChanged, nil
+}
+
+func mergePatchMaps(base, patch map[string]any) map[string]any {
+	if base == nil {
+		base = make(map[string]any, len(patch))
+	}
+	for k, v := range patch {
+		if v == nil {
+			delete(base, k)
+			continue
+		}
+		if subPatch, ok := v.(map[string]any); ok {
+			subBase, _ := base[k].(map[string]any)
+			base[k] = mergePatchMaps(subBase, subPatch)
+			continue
+		}
+		base[k] = v
+	}
+	return base
+}
+
+func paginateSlice[T any](items []T, opts metav1.ListOptions) ([]T, string) {
+	start := 0
+	if opts.Continue != "" {
+		if n, err := strconv.Atoi(opts.Continue); err == nil && n >= 0 {
+			start = n
+		}
+	}
+	if start >= len(items) {
+		return nil, ""
+	}
+	end := len(items)
+	var next string
+	if opts.Limit > 0 && start+int(opts.Limit) < end {
+		end = start + int(opts.Limit)
+		next = strconv.Itoa(end)
+	}
+	return items[start:end], next
+}
+
+func matchLabelSelector(raw string, lbls map[string]string) bool {
+	if raw == "" {
+		return true
+	}
+	sel, err := labels.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return sel.Matches(labels.Set(lbls))
+}
+
+func (fc *fakeClient) GetPV(_ context.Context, name string) (*corev1.PersistentVolume, error) {
+	if fc.hooks.getPV != nil {
+		return fc.hooks.getPV(name)
+	}
+	fc.mu.RLock()
+	defer fc.mu.RUnlock()
+	pv, ok := fc.pvs[name]
+	if !ok {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "persistentvolumes"}, name)
+	}
+	return pv.DeepCopy(), nil
+}
+
+func (fc *fakeClient) ListPVs(_ context.Context, opts metav1.ListOptions) (*corev1.PersistentVolumeList, error) {
+	fc.mu.Lock()
+	fc.hooks.countListPV++
+	all := make([]corev1.PersistentVolume, 0, len(fc.pvs))
+	for _, pv := range fc.pvs {
+		if matchLabelSelector(opts.LabelSelector, pv.Labels) {
+			all = append(all, *pv.DeepCopy())
+		}
+	}
+	rv := strconv.FormatInt(fc.rvSeq, 10)
+	fc.mu.Unlock()
+
+	slices.SortFunc(all, func(a, b corev1.PersistentVolume) int { return cmp.Compare(a.Name, b.Name) })
+	page, cont := paginateSlice(all, opts)
+	return &corev1.PersistentVolumeList{
+		ListMeta: metav1.ListMeta{ResourceVersion: rv, Continue: cont},
+		Items:    page,
+	}, nil
+}
+
+func (fc *fakeClient) PatchPV(_ context.Context, name string, patch []byte) (*corev1.PersistentVolume, error) {
+	if fc.hooks.patchPV != nil {
+		if err := fc.hooks.patchPV(name, patch); err != nil {
+			return nil, err
+		}
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	pv, ok := fc.pvs[name]
+	if !ok {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "persistentvolumes"}, name)
+	}
+	var updated corev1.PersistentVolume
+	if _, err := applyMergePatchJSON(pv, patch, &updated); err != nil {
+		return nil, err
+	}
+	updated.ResourceVersion = fc.nextRVLocked()
+	fc.pvs[name] = &updated
+	fc.broadcastLocked(fc.pvWatch, watch.Modified, "", name, &updated)
+	return updated.DeepCopy(), nil
+}
+
+func (fc *fakeClient) WatchPV(_ context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+	if fc.hooks.disableW {
+		return nil, errors.New("watch disabled")
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fw := watch.NewFakeWithChanSize(64, false)
+	fc.pvWatch = append(fc.pvWatch, &watchSub{fw: fw, nameOnly: parseNameFieldSelector(opts.FieldSelector)})
+	return fw, nil
+}
+
+func (fc *fakeClient) GetPVC(_ context.Context, ns, name string) (*corev1.PersistentVolumeClaim, error) {
+	fc.mu.RLock()
+	defer fc.mu.RUnlock()
+	pvc, ok := fc.pvcs[types.NamespacedName{Namespace: ns, Name: name}]
+	if !ok {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "persistentvolumeclaims"}, name)
+	}
+	return pvc.DeepCopy(), nil
+}
+
+func (fc *fakeClient) CreatePVC(_ context.Context, ns string, pvc *corev1.PersistentVolumeClaim) (*corev1.PersistentVolumeClaim, error) {
+	cp := pvc.DeepCopy()
+	cp.Namespace = ns
+	if fc.hooks.createPVC != nil {
+		if err := fc.hooks.createPVC(ns, cp); err != nil {
+			return nil, err
+		}
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	key := types.NamespacedName{Namespace: ns, Name: cp.Name}
+	if _, exists := fc.pvcs[key]; exists {
+		return nil, apierrors.NewAlreadyExists(schema.GroupResource{Resource: "persistentvolumeclaims"}, cp.Name)
+	}
+	cp.ResourceVersion = fc.nextRVLocked()
+	if cp.UID == "" {
+		cp.UID = types.UID("uid-pvc-" + cp.ResourceVersion)
+	}
+	fc.pvcs[key] = cp
+	fc.broadcastLocked(fc.pvcWatch, watch.Added, ns, cp.Name, cp)
+	return cp.DeepCopy(), nil
+}
+
+func (fc *fakeClient) PatchPVC(_ context.Context, ns, name string, patch []byte) (*corev1.PersistentVolumeClaim, error) {
+	if fc.hooks.patchPVC != nil {
+		if err := fc.hooks.patchPVC(ns, name, patch); err != nil {
+			return nil, err
+		}
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	key := types.NamespacedName{Namespace: ns, Name: name}
+	pvc, ok := fc.pvcs[key]
+	if !ok {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "persistentvolumeclaims"}, name)
+	}
+	var updated corev1.PersistentVolumeClaim
+	if _, err := applyMergePatchJSON(pvc, patch, &updated); err != nil {
+		return nil, err
+	}
+	updated.ResourceVersion = fc.nextRVLocked()
+	fc.pvcs[key] = &updated
+	fc.broadcastLocked(fc.pvcWatch, watch.Modified, ns, name, &updated)
+	return updated.DeepCopy(), nil
+}
+
+func (fc *fakeClient) DeletePVC(_ context.Context, ns, name string, opts metav1.DeleteOptions) error {
+	if fc.hooks.deletePVC != nil {
+		if err := fc.hooks.deletePVC(ns, name, opts); err != nil {
+			return err
+		}
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	key := types.NamespacedName{Namespace: ns, Name: name}
+	pvc, ok := fc.pvcs[key]
+	if !ok {
+		return apierrors.NewNotFound(schema.GroupResource{Resource: "persistentvolumeclaims"}, name)
+	}
+	if opts.Preconditions != nil {
+		if opts.Preconditions.UID != nil && pvc.UID != *opts.Preconditions.UID {
+			return apierrors.NewConflict(schema.GroupResource{Resource: "persistentvolumeclaims"}, name, errors.New("uid precondition failed"))
+		}
+		if opts.Preconditions.ResourceVersion != nil && pvc.ResourceVersion != *opts.Preconditions.ResourceVersion {
+			return apierrors.NewConflict(schema.GroupResource{Resource: "persistentvolumeclaims"}, name, errors.New("resourceVersion precondition failed"))
+		}
+	}
+	delete(fc.pvcs, key)
+	fc.broadcastLocked(fc.pvcWatch, watch.Deleted, ns, name, pvc)
+	return nil
+}
+
+func (fc *fakeClient) WatchPVC(_ context.Context, ns string, opts metav1.ListOptions) (watch.Interface, error) {
+	if fc.hooks.disableW {
+		return nil, errors.New("watch disabled")
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fw := watch.NewFakeWithChanSize(64, false)
+	fc.pvcWatch = append(fc.pvcWatch, &watchSub{fw: fw, ns: ns, nameOnly: parseNameFieldSelector(opts.FieldSelector)})
+	return fw, nil
+}
+
+func (fc *fakeClient) GetNamespace(_ context.Context, name string) (*corev1.Namespace, error) {
+	fc.mu.Lock()
+	fc.hooks.countGetNS++
+	ns, ok := fc.nss[name]
+	fc.mu.Unlock()
+	if !ok {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "namespaces"}, name)
+	}
+	return ns.DeepCopy(), nil
+}
+
+func (fc *fakeClient) ListNamespaceMeta(_ context.Context, opts metav1.ListOptions) (*metav1.PartialObjectMetadataList, error) {
+	fc.mu.Lock()
+	fc.hooks.countListNS++
+	all := make([]metav1.PartialObjectMetadata, 0, len(fc.nss))
+	for _, ns := range fc.nss {
+		all = append(all, metav1.PartialObjectMetadata{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+			ObjectMeta: *ns.ObjectMeta.DeepCopy(),
+		})
+	}
+	rv := strconv.FormatInt(fc.rvSeq, 10)
+	fc.mu.Unlock()
+
+	slices.SortFunc(all, func(a, b metav1.PartialObjectMetadata) int { return cmp.Compare(a.Name, b.Name) })
+	page, cont := paginateSlice(all, opts)
+	return &metav1.PartialObjectMetadataList{
+		ListMeta: metav1.ListMeta{ResourceVersion: rv, Continue: cont},
+		Items:    page,
+	}, nil
+}
+
+func (fc *fakeClient) GetTrashedVolume(_ context.Context, ns, name string) (*voltrashv1alpha1.TrashedVolume, error) {
+	fc.mu.Lock()
+	fc.hooks.countGetTV++
+	tv, ok := fc.tvs[types.NamespacedName{Namespace: ns, Name: name}]
+	fc.mu.Unlock()
+	if !ok {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Group: voltrashv1alpha1.GroupVersion.Group, Resource: trashedVolumesRes}, name)
+	}
+	return tv.DeepCopy(), nil
+}
+
+func (fc *fakeClient) ListTrashedVolumes(_ context.Context, ns string, opts metav1.ListOptions) (*voltrashv1alpha1.TrashedVolumeList, error) {
+	fc.mu.Lock()
+	fc.hooks.countListTV++
+	all := make([]voltrashv1alpha1.TrashedVolume, 0, len(fc.tvs))
+	for _, tv := range fc.tvs {
+		if ns != "" && tv.Namespace != ns {
+			continue
+		}
+		if matchLabelSelector(opts.LabelSelector, tv.Labels) {
+			all = append(all, *tv.DeepCopy())
+		}
+	}
+	rv := strconv.FormatInt(fc.rvSeq, 10)
+	fc.mu.Unlock()
+
+	slices.SortFunc(all, func(a, b voltrashv1alpha1.TrashedVolume) int {
+		if d := cmp.Compare(a.Namespace, b.Namespace); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	page, cont := paginateSlice(all, opts)
+	return &voltrashv1alpha1.TrashedVolumeList{
+		ListMeta: metav1.ListMeta{ResourceVersion: rv, Continue: cont},
+		Items:    page,
+	}, nil
+}
+
+func (fc *fakeClient) PatchTrashedVolume(_ context.Context, ns, name string, patch []byte) (*voltrashv1alpha1.TrashedVolume, error) {
+	if fc.hooks.patchTV != nil {
+		if err := fc.hooks.patchTV(ns, name, patch); err != nil {
+			return nil, err
+		}
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	key := types.NamespacedName{Namespace: ns, Name: name}
+	tv, ok := fc.tvs[key]
+	if !ok {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Group: voltrashv1alpha1.GroupVersion.Group, Resource: trashedVolumesRes}, name)
+	}
+	var updated voltrashv1alpha1.TrashedVolume
+	specChanged, err := applyMergePatchJSON(tv, patch, &updated)
+	if err != nil {
+		return nil, err
+	}
+	if specChanged && updated.Generation > 0 {
+		updated.Generation++
+	}
+	updated.ResourceVersion = fc.nextRVLocked()
+	fc.tvs[key] = &updated
+	fc.broadcastLocked(fc.tvWatch, watch.Modified, ns, name, &updated)
+	return updated.DeepCopy(), nil
+}
+
+func (fc *fakeClient) WatchTrashedVolumes(_ context.Context, ns string, opts metav1.ListOptions) (watch.Interface, error) {
+	if fc.hooks.disableW {
+		return nil, errors.New("watch disabled")
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fw := watch.NewFakeWithChanSize(64, false)
+	fc.tvWatch = append(fc.tvWatch, &watchSub{fw: fw, ns: ns, nameOnly: parseNameFieldSelector(opts.FieldSelector)})
+	return fw, nil
+}
+
+// Test mutation helpers (simulate controller / kube-controller-manager state changes).
+
+func (fc *fakeClient) mutateTV(ns, name string, fn func(*voltrashv1alpha1.TrashedVolume)) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	key := types.NamespacedName{Namespace: ns, Name: name}
+	tv, ok := fc.tvs[key]
+	if !ok {
+		return
+	}
+	cp := tv.DeepCopy()
+	fn(cp)
+	cp.ResourceVersion = fc.nextRVLocked()
+	fc.tvs[key] = cp
+	fc.broadcastLocked(fc.tvWatch, watch.Modified, ns, name, cp)
+}
+
+func (fc *fakeClient) deleteTV(ns, name string) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	key := types.NamespacedName{Namespace: ns, Name: name}
+	tv, ok := fc.tvs[key]
+	if !ok {
+		return
+	}
+	delete(fc.tvs, key)
+	fc.broadcastLocked(fc.tvWatch, watch.Deleted, ns, name, tv)
+}
+
+func (fc *fakeClient) mutatePV(name string, fn func(*corev1.PersistentVolume)) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	pv, ok := fc.pvs[name]
+	if !ok {
+		return
+	}
+	cp := pv.DeepCopy()
+	fn(cp)
+	cp.ResourceVersion = fc.nextRVLocked()
+	fc.pvs[name] = cp
+	fc.broadcastLocked(fc.pvWatch, watch.Modified, "", name, cp)
+}
+
+func (fc *fakeClient) mutatePVC(ns, name string, fn func(*corev1.PersistentVolumeClaim)) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	key := types.NamespacedName{Namespace: ns, Name: name}
+	pvc, ok := fc.pvcs[key]
+	if !ok {
+		return
+	}
+	cp := pvc.DeepCopy()
+	fn(cp)
+	cp.ResourceVersion = fc.nextRVLocked()
+	fc.pvcs[key] = cp
+	fc.broadcastLocked(fc.pvcWatch, watch.Modified, ns, name, cp)
+}
+
 type testHarness struct {
 	app *App
-	c   client.Client
+	c   *fakeClient
 	in  *bytes.Buffer
 	out *bytes.Buffer
 	err *bytes.Buffer
 }
 
-func newTestHarness(t *testing.T, defaultNS string, funcs interceptor.Funcs, objs ...client.Object) *testHarness {
+func newTestHarness(t *testing.T, defaultNS string, hooks fakeHooks, objs ...runtime.Object) *testHarness {
 	t.Helper()
-	scheme := NewScheme()
-	builder := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithStatusSubresource(
-			&voltrashv1alpha1.TrashedVolume{},
-			&corev1.PersistentVolume{},
-			&corev1.PersistentVolumeClaim{},
-		).
-		WithObjects(objs...)
-	if funcs.Patch != nil || funcs.Delete != nil || funcs.Create != nil || funcs.Get != nil || funcs.List != nil {
-		builder = builder.WithInterceptorFuncs(funcs)
-	}
-	c := builder.Build()
-
+	fc := newFakeClient(hooks, objs...)
 	inBuf := &bytes.Buffer{}
 	outBuf := &bytes.Buffer{}
 	errBuf := &bytes.Buffer{}
 
 	app := &App{
-		ClientFactory: func(GlobalOptions) (client.Client, string, error) {
-			return c, defaultNS, nil
+		ClientFactory: func(GlobalOptions) (Client, string, error) {
+			return fc, defaultNS, nil
 		},
 		In:           inBuf,
 		Out:          outBuf,
@@ -76,9 +598,8 @@ func newTestHarness(t *testing.T, defaultNS string, funcs interceptor.Funcs, obj
 		Now:          func() time.Time { return fixedNow },
 		PollInterval: 2 * time.Millisecond,
 		Version:      VersionInfo{Version: "v0.2.0-test", Commit: "abc1234", Date: "2026-12-10"},
-		Scheme:       scheme,
 	}
-	return &testHarness{app: app, c: c, in: inBuf, out: outBuf, err: errBuf}
+	return &testHarness{app: app, c: fc, in: inBuf, out: outBuf, err: errBuf}
 }
 
 func makeNS(name string, uid types.UID, terminating bool) *corev1.Namespace {
@@ -98,9 +619,10 @@ func makeNS(name string, uid types.UID, terminating bool) *corev1.Namespace {
 func makeTV(ns, name, claim, pv, sc, capStr string, uid types.UID, trashedAt, expireAt time.Time, phase voltrashv1alpha1.TrashedVolumePhase) *voltrashv1alpha1.TrashedVolume {
 	return &voltrashv1alpha1.TrashedVolume{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: ns,
-			Name:      name,
-			UID:       uid,
+			Namespace:  ns,
+			Name:       name,
+			UID:        uid,
+			Generation: 1,
 		},
 		Spec: voltrashv1alpha1.TrashedVolumeSpec{
 			ClaimName:        claim,
@@ -113,8 +635,9 @@ func makeTV(ns, name, claim, pv, sc, capStr string, uid types.UID, trashedAt, ex
 			ExpireAt:         metav1.NewTime(expireAt),
 		},
 		Status: voltrashv1alpha1.TrashedVolumeStatus{
-			Phase:    phase,
-			ExpireAt: new(metav1.NewTime(expireAt)),
+			ObservedGeneration: 1,
+			Phase:              phase,
+			ExpireAt:           new(metav1.NewTime(expireAt)),
 		},
 	}
 }
@@ -193,19 +716,55 @@ func TestFormatRemaining(t *testing.T) {
 	}
 }
 
+func TestSanitizeTerminal(t *testing.T) {
+	got := sanitizeTerminal("bad\x1b[31mred\x1b[0m\tline\nnext\r")
+	want := "badred line next "
+	if got != want {
+		t.Fatalf("sanitizeTerminal() = %q, want %q", got, want)
+	}
+}
+
+func TestCLISchemeEncodesCoreV1ListOptionsAndDecodesPartialObjectMetadataList(t *testing.T) {
+	params, err := cliParamCodec.EncodeParameters(&metav1.ListOptions{Limit: 500, Continue: "tok"}, corev1.SchemeGroupVersion)
+	if err != nil {
+		t.Fatalf("EncodeParameters(core/v1 ListOptions) error = %v", err)
+	}
+	if params.Get("limit") != "500" || params.Get("continue") != "tok" {
+		t.Fatalf("unexpected encoded params: %v", params)
+	}
+
+	raw := []byte(`{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","items":[{"metadata":{"name":"demo","uid":"ns-uid-1"}}]}`)
+	obj, _, err := cliCodecs.UniversalDeserializer().Decode(raw, nil, nil)
+	if err != nil {
+		t.Fatalf("Decode(PartialObjectMetadataList) error = %v", err)
+	}
+	list, ok := obj.(*metav1.PartialObjectMetadataList)
+	if !ok || len(list.Items) != 1 || list.Items[0].Name != "demo" || list.Items[0].UID != "ns-uid-1" {
+		t.Fatalf("unexpected decoded metadata list: %#v", obj)
+	}
+}
+
 func TestVersionAndRootHelp(t *testing.T) {
-	t.Run("root-help-default", func(t *testing.T) {
-		h := newTestHarness(t, "default", interceptor.Funcs{})
+	t.Run("root-help-default-and-help-help", func(t *testing.T) {
+		h := newTestHarness(t, "default", fakeHooks{})
 		if err := h.app.Run(context.Background(), nil); err != nil {
 			t.Fatalf("Run() error = %v", err)
 		}
 		if !strings.Contains(h.out.String(), "recover-orphan") {
 			t.Fatalf("expected usage to list subcommands, got:\n%s", h.out.String())
 		}
+
+		h.out.Reset()
+		if err := h.app.Run(context.Background(), []string{"help", "help"}); err != nil {
+			t.Fatalf("help help error = %v", err)
+		}
+		if !strings.Contains(h.out.String(), "kubectl-voltrash") {
+			t.Fatalf("expected root usage for 'help help', got:\n%s", h.out.String())
+		}
 	})
 
 	t.Run("help-subcommand", func(t *testing.T) {
-		h := newTestHarness(t, "default", interceptor.Funcs{})
+		h := newTestHarness(t, "default", fakeHooks{})
 		if err := h.app.Run(context.Background(), []string{"help", "restore"}); err != nil {
 			t.Fatalf("Run() error = %v", err)
 		}
@@ -215,15 +774,15 @@ func TestVersionAndRootHelp(t *testing.T) {
 	})
 
 	t.Run("unknown-command", func(t *testing.T) {
-		h := newTestHarness(t, "default", interceptor.Funcs{})
+		h := newTestHarness(t, "default", fakeHooks{})
 		err := h.app.Run(context.Background(), []string{"bogus"})
 		if err == nil || !strings.Contains(err.Error(), "unknown command") {
 			t.Fatalf("expected unknown command error, got %v", err)
 		}
 	})
 
-	t.Run("version-text-and-json-and-yaml", func(t *testing.T) {
-		h := newTestHarness(t, "default", interceptor.Funcs{})
+	t.Run("version-text-json-yaml-and-flag-validation", func(t *testing.T) {
+		h := newTestHarness(t, "default", fakeHooks{})
 		if err := h.app.Run(context.Background(), []string{"version"}); err != nil {
 			t.Fatalf("version error = %v", err)
 		}
@@ -250,16 +809,35 @@ func TestVersionAndRootHelp(t *testing.T) {
 		if !strings.Contains(h.out.String(), "version: v0.2.0-test") {
 			t.Fatalf("unexpected version yaml:\n%s", h.out.String())
 		}
+
+		if err := h.app.Run(context.Background(), []string{"version", "-o", "wide"}); err == nil {
+			t.Fatal("expected error for version -o wide")
+		}
+		if err := h.app.Run(context.Background(), []string{"-n", "demo", "version"}); err == nil {
+			t.Fatal("expected error for -n demo version")
+		}
+		if err := h.app.Run(context.Background(), []string{"--version", "extra"}); err == nil {
+			t.Fatal("expected error for trailing args with --version")
+		}
 	})
 
-	t.Run("version-flag-dev-default", func(t *testing.T) {
-		h := newTestHarness(t, "default", interceptor.Funcs{})
+	t.Run("version-partial-commit-and-dev-default", func(t *testing.T) {
+		h := newTestHarness(t, "default", fakeHooks{})
 		h.app.Version = VersionInfo{Version: "dev", Commit: "none", Date: "unknown"}
 		if err := h.app.Run(context.Background(), []string{"--version"}); err != nil {
 			t.Fatalf("--version error = %v", err)
 		}
 		if got := strings.TrimSpace(h.out.String()); got != "kubectl-voltrash dev" {
 			t.Fatalf("got %q, want %q", got, "kubectl-voltrash dev")
+		}
+
+		h.out.Reset()
+		h.app.Version = VersionInfo{Version: "v1.0.0", Commit: "deadbeef", Date: "unknown"}
+		if err := h.app.Run(context.Background(), []string{"version"}); err != nil {
+			t.Fatalf("version error = %v", err)
+		}
+		if got := strings.TrimSpace(h.out.String()); got != "kubectl-voltrash v1.0.0 (commit: deadbeef)" {
+			t.Fatalf("got %q, want partial metadata without empty date", got)
 		}
 	})
 }

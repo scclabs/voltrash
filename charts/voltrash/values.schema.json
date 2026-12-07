@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "voltrash Helm chart values",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {
+      "type": "object"
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" },
+        "digest": { "type": "string", "pattern": "^(|sha256:[0-9a-fA-F]{64})$" },
+        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "nameOverride": { "type": "string" },
+    "fullnameOverride": { "type": "string" },
+    "replicas": { "type": "integer", "minimum": 0 },
+    "leaderElection": { "type": "boolean" },
+    "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
+    "gomemlimit": { "type": "string" },
+    "env": { "type": "array", "items": { "type": "object" } },
+    "extraArgs": { "type": "array", "items": { "type": "string" } },
+    "defaultRetention": { "type": "string", "minLength": 1 },
+    "maxRetention": { "type": ["string", "integer"] },
+    "allowPurge": { "type": "boolean" },
+    "pauseExpiry": { "type": "boolean" },
+    "expiringSoonThreshold": { "type": ["string", "integer"] },
+    "tuning": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kubeAPIQPS": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "kubeAPIBurst": { "type": ["integer", "null"], "minimum": 1 },
+        "maxConcurrentReconciles": { "type": ["integer", "null"], "minimum": 1 },
+        "enableHTTP2": { "type": "boolean" }
+      }
+    },
+    "protection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "includeStorageClasses": { "type": "array", "items": { "type": "string" } },
+        "excludeStorageClasses": { "type": "array", "items": { "type": "string" } },
+        "excludeNamespaces": { "type": "array", "items": { "type": "string" } },
+        "namespaceSelector": { "type": "string" }
+      }
+    },
+    "quota": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxTrashedVolumesPerNamespace": { "type": "integer", "minimum": 0 },
+        "maxTrashedBytesPerNamespace": { "type": ["string", "integer"] },
+        "exceededPolicy": { "type": "string", "enum": ["skip", "evict-oldest"] }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "secure": { "type": "boolean" },
+        "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+        "certSecretName": { "type": "string" },
+        "serviceMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "interval": { "type": "string" },
+            "scrapeTimeout": { "type": "string" },
+            "additionalLabels": { "type": "object" },
+            "authorization": { "type": "object" },
+            "bearerTokenFile": { "type": "string" },
+            "tlsConfig": { "type": "object" }
+          }
+        },
+        "prometheusRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "additionalLabels": { "type": "object" },
+            "overdueFor": { "type": "string" },
+            "orphanFor": { "type": "string" },
+            "pausedFor": { "type": "string" }
+          }
+        }
+      }
+    },
+    "rbac": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "aggregateToDefaultRoles": { "type": "boolean" }
+      }
+    },
+    "resources": { "type": "object" },
+    "imagePullSecrets": { "type": "array", "items": { "type": "object" } },
+    "priorityClassName": { "type": "string" },
+    "nodeSelector": { "type": "object" },
+    "tolerations": { "type": "array", "items": { "type": "object" } },
+    "affinity": { "type": "object" },
+    "topologySpreadConstraints": { "type": "array", "items": { "type": "object" } },
+    "podAnnotations": { "type": "object" },
+    "podLabels": { "type": "object" },
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minAvailable": { "type": ["integer", "string", "null"] },
+        "maxUnavailable": { "type": ["integer", "string", "null"] }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "metricsIngressFrom": { "type": "array", "items": { "type": "object" } },
+        "metricsIngressPodSelector": { "type": "object" },
+        "egress": { "type": "array", "items": { "type": "object" } }
+      }
+    }
+  }
+}
