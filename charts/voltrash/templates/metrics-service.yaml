@@ -1,0 +1,19 @@
+{{- if .Values.metrics.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "voltrash.fullname" . }}-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voltrash.labels" . | nindent 4 }}
+    control-plane: controller-manager
+    app.kubernetes.io/component: metrics
+spec:
+  ports:
+    - name: {{ include "voltrash.metricsScheme" . }}
+      port: {{ include "voltrash.metricsPort" . }}
+      protocol: TCP
+      targetPort: {{ include "voltrash.metricsScheme" . }}
+  selector:
+    {{- include "voltrash.selectorLabels" . | nindent 4 }}
+{{- end }}

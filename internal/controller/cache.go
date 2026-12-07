@@ -198,12 +198,14 @@ func transformPV(obj any) (any, error) {
 		}
 	}
 
-	// Bound PVs never need UID or storage sizing/modes/class while Bound; when
-	// a PV transitions to Released, the API server delivers the complete object.
+	// Bound PVs never need UID or storage sizing/modes while Bound; keep
+	// StorageClassName for accurate managed-volume metrics and wait for the full
+	// object delivered when a PV transitions to Released.
 	if phase == corev1.VolumeBound {
 		pv.UID = ""
 		pv.Spec = corev1.PersistentVolumeSpec{
 			PersistentVolumeReclaimPolicy: policy,
+			StorageClassName:              pv.Spec.StorageClassName,
 			ClaimRef:                      claimRef,
 		}
 		return pv, nil
@@ -255,8 +257,13 @@ func transformNamespace(obj any) (any, error) {
 }
 
 func transformTrashedVolume(obj any) (any, error) {
+	var gen int64
+	if tv, ok := obj.(*voltrashv1alpha1.TrashedVolume); ok {
+		gen = tv.Generation
+	}
 	obj, _ = stripCommonMetadata(obj)
 	if tv, ok := obj.(*voltrashv1alpha1.TrashedVolume); ok {
+		tv.Generation = gen
 		tv.Labels = nil
 		tv.Annotations = nil
 	}

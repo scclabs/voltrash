@@ -20,6 +20,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"math"
@@ -33,11 +34,13 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
 	"github.com/scclabs/voltrash/internal/controller"
+	"github.com/scclabs/voltrash/internal/metrics"
 	"github.com/scclabs/voltrash/internal/trash"
 )
 
@@ -57,6 +60,8 @@ func main() {
 	var metricsAddr string
 	var probeAddr string
 	var defaultRetentionRaw string
+	var maxRetentionRaw string
+	var allowPurge bool
 	var enableLeaderElection bool
 	var secureMetrics bool
 	var enableHTTP2 bool
@@ -69,6 +74,11 @@ func main() {
 	flag.StringVar(&defaultRetentionRaw, "default-retention", "168h",
 		"Default retention duration for trashed volumes when not overridden by Namespace annotation "+
 			trash.AnnotationRetention+" (e.g. 168h, 7d).")
+	flag.StringVar(&maxRetentionRaw, "max-retention", "720h",
+		"Maximum total retention duration from trashedAt allowed via TrashedVolume.spec.extendUntil "+
+			"(e.g. 720h, 30d; set to 0 to disable the limit).")
+	flag.BoolVar(&allowPurge, "allow-purge", true,
+		"Allow immediate reclamation of trashed volumes when TrashedVolume.spec.purge is set to true.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
@@ -94,6 +104,15 @@ func main() {
 	if err != nil {
 		setupLog.Error(err, "Invalid --default-retention value", "value", defaultRetentionRaw)
 		os.Exit(1)
+	}
+	maxRetention, err := trash.ParseNonNegativeDuration(maxRetentionRaw)
+	if err != nil {
+		setupLog.Error(err, "Invalid --max-retention value", "value", maxRetentionRaw)
+		os.Exit(1)
+	}
+	if maxRetention > 0 && defaultRetention > maxRetention {
+		setupLog.Info("Raised effective max retention to match default retention",
+			"maxRetention", maxRetention.String(), "defaultRetention", defaultRetention.String())
 	}
 	if math.IsNaN(kubeAPIQPS) || math.IsInf(kubeAPIQPS, 0) || kubeAPIQPS <= 0 {
 		setupLog.Error(nil, "Invalid --kube-api-qps value; must be positive and finite", "value", kubeAPIQPS)
@@ -151,6 +170,7 @@ func main() {
 	if err := (&controller.ProtectReconciler{
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
+		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/protect"),
 		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "voltrash-protect")
@@ -160,12 +180,21 @@ func main() {
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
 		DefaultRetention:        defaultRetention,
+		MaxRetention:            maxRetention,
+		AllowPurge:              allowPurge,
 		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
 		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "voltrash-trash")
 		os.Exit(1)
 	}
+
+	collector := metrics.NewCollector(mgr.Elected())
+	if err := collector.SetupWithCache(context.Background(), mgr.GetCache()); err != nil {
+		setupLog.Error(err, "Failed to set up metrics collector")
+		os.Exit(1)
+	}
+	ctrlmetrics.Registry.MustRegister(collector)
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")

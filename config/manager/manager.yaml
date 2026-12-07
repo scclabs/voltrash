@@ -44,6 +44,8 @@ spec:
           - --leader-elect
           - --health-probe-bind-address=:8081
           - --default-retention=168h
+          - --max-retention=720h
+          - --allow-purge=true
         image: controller:latest
         name: manager
         ports:

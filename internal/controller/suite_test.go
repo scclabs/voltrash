@@ -39,10 +39,14 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
+	"github.com/scclabs/voltrash/internal/metrics"
 	"github.com/scclabs/voltrash/internal/trash"
 )
 
-const testDefaultRetention = 24 * time.Hour
+const (
+	testDefaultRetention = 24 * time.Hour
+	testMaxRetention     = 72 * time.Hour
+)
 
 var (
 	ctx       context.Context
@@ -107,15 +111,21 @@ var _ = BeforeSuite(func() {
 	Expect((&ProtectReconciler{
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
+		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/protect"),
 		MaxConcurrentReconciles: 4,
 	}).SetupWithManager(mgr)).To(Succeed())
 	Expect((&TrashReconciler{
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
 		DefaultRetention:        testDefaultRetention,
+		MaxRetention:            testMaxRetention,
+		AllowPurge:              true,
 		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
 		MaxConcurrentReconciles: 4,
 	}).SetupWithManager(mgr)).To(Succeed())
+
+	testCollector := metrics.NewCollector(mgr.Elected())
+	Expect(testCollector.SetupWithCache(ctx, mgr.GetCache())).To(Succeed())
 
 	go func() {
 		defer GinkgoRecover()

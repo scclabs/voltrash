@@ -46,6 +46,32 @@ func TestLabelHelpers(t *testing.T) {
 	}
 }
 
+func TestTrashedAtFrom(t *testing.T) {
+	want := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		wantOK      bool
+	}{
+		{"valid RFC3339", map[string]string{AnnotationTrashedAt: want.Format(time.RFC3339)}, true},
+		{"missing", nil, false},
+		{"empty", map[string]string{AnnotationTrashedAt: ""}, false},
+		{"malformed", map[string]string{AnnotationTrashedAt: "not-a-time"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := TrashedAtFrom(tt.annotations)
+			if ok != tt.wantOK {
+				t.Fatalf("TrashedAtFrom() ok = %v, want %v", ok, tt.wantOK)
+			}
+			if ok && !got.Equal(want) {
+				t.Errorf("TrashedAtFrom() = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestExpireAtFrom(t *testing.T) {
 	want := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
 
@@ -176,6 +202,43 @@ func TestParseDuration(t *testing.T) {
 				t.Errorf("ParseDuration(%q) = %v, want %v", tt.raw, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestParseNonNegativeDuration(t *testing.T) {
+	tests := []struct {
+		raw     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{raw: "0", want: 0},
+		{raw: " 0h ", want: 0},
+		{raw: "0d", want: 0},
+		{raw: "0s", want: 0},
+		{raw: "0m", want: 0},
+		{raw: "30d", want: 30 * 24 * time.Hour},
+		{raw: "720h", want: 720 * time.Hour},
+		{raw: "-1h", wantErr: true},
+		{raw: "", wantErr: true},
+		{raw: "forever", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.raw, func(t *testing.T) {
+			got, err := ParseNonNegativeDuration(tt.raw)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ParseNonNegativeDuration(%q) error = %v, wantErr %v", tt.raw, err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Errorf("ParseNonNegativeDuration(%q) = %v, want %v", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestResolveRetentionFromAnnotationsReportsInvalid(t *testing.T) {
+	d, bad, err := ResolveRetentionFromAnnotations(map[string]string{AnnotationRetention: "7days"}, 24*time.Hour)
+	if d != 24*time.Hour || bad != "7days" || err == nil {
+		t.Fatalf("ResolveRetentionFromAnnotations() = (%v, %q, %v), want (24h, 7days, non-nil err)", d, bad, err)
 	}
 }
 

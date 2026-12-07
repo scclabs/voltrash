@@ -33,6 +33,9 @@ import (
 // +kubebuilder:validation:XValidation:rule="self.trashedAt == oldSelf.trashedAt",message="trashedAt is immutable"
 // +kubebuilder:validation:XValidation:rule="self.expireAt == oldSelf.expireAt",message="expireAt is immutable"
 // +kubebuilder:validation:XValidation:rule="!(has(oldSelf.restore) && oldSelf.restore) || (has(self.restore) && self.restore)",message="restore cannot be cleared once set"
+// +kubebuilder:validation:XValidation:rule="!(has(oldSelf.purge) && oldSelf.purge) || (has(self.purge) && self.purge)",message="purge cannot be cleared once set"
+// +kubebuilder:validation:XValidation:rule="!(has(self.restore) && self.restore && has(self.purge) && self.purge)",message="restore and purge are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!has(self.extendUntil) || self.extendUntil > self.expireAt",message="extendUntil must be after initial expireAt"
 type TrashedVolumeSpec struct {
 	// ClaimName is the original PersistentVolumeClaim name.
 	// +kubebuilder:validation:MinLength=1
@@ -65,11 +68,13 @@ type TrashedVolumeSpec struct {
 	// TrashedAt is when the volume entered the trash.
 	TrashedAt metav1.Time `json:"trashedAt"`
 
-	// ExpireAt is when the backing PersistentVolume will be released for reclamation.
+	// ExpireAt is the initial expiration timestamp recorded when the volume entered the trash.
+	// Effective expiration (including extensions) is reported in status.expireAt.
 	ExpireAt metav1.Time `json:"expireAt"`
 
 	// Restore triggers restoring the volume to a PersistentVolumeClaim in this
 	// namespace when set to true. Once set to true, it cannot be reverted.
+	// Mutually exclusive with Purge.
 	// +optional
 	// +kubebuilder:default=false
 	Restore bool `json:"restore,omitempty"`
@@ -79,23 +84,92 @@ type TrashedVolumeSpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$`
 	RestoreClaimName string `json:"restoreClaimName,omitempty"`
+
+	// Purge triggers immediate reclamation of the backing PersistentVolume before
+	// ExpireAt when set to true, provided the operator allows purge. Once set to
+	// true, it cannot be reverted, and it is mutually exclusive with Restore.
+	// +optional
+	// +kubebuilder:default=false
+	Purge bool `json:"purge,omitempty"`
+
+	// ExtendUntil requests extending the volume's expiration time beyond its
+	// initial ExpireAt, subject to the operator's maximum retention policy.
+	// It never shortens an existing expiration time on the backing PV.
+	// +optional
+	ExtendUntil *metav1.Time `json:"extendUntil,omitempty"`
+}
+
+// TrashedVolumePhase summarizes the lifecycle state of a TrashedVolume.
+// +kubebuilder:validation:Enum=Trashed;Restoring;RestoreConflict;RestoreInvalid;PurgeDisabled
+type TrashedVolumePhase string
+
+const (
+	// TrashedVolumePhaseTrashed indicates the volume is retained in the trash awaiting restoration or expiry.
+	TrashedVolumePhaseTrashed TrashedVolumePhase = "Trashed"
+	// TrashedVolumePhaseRestoring indicates restoration is in progress and waiting for the recreated PVC to bind.
+	TrashedVolumePhaseRestoring TrashedVolumePhase = "Restoring"
+	// TrashedVolumePhaseRestoreConflict indicates restoration is blocked because the target PVC name already exists.
+	TrashedVolumePhaseRestoreConflict TrashedVolumePhase = "RestoreConflict"
+	// TrashedVolumePhaseRestoreInvalid indicates restoration or purge was rejected because ownership validation failed.
+	TrashedVolumePhaseRestoreInvalid TrashedVolumePhase = "RestoreInvalid"
+	// TrashedVolumePhasePurgeDisabled indicates purge was requested while immediate purge is disabled by operator policy.
+	TrashedVolumePhasePurgeDisabled TrashedVolumePhase = "PurgeDisabled"
+
+	// ConditionTypeReady indicates whether the trashed volume is in a healthy waiting state in the trash.
+	ConditionTypeReady = "Ready"
+	// ConditionTypeRetentionExtended reports the status of a spec.extendUntil request.
+	ConditionTypeRetentionExtended = "RetentionExtended"
+)
+
+// TrashedVolumeStatus reports the observed state of a TrashedVolume.
+type TrashedVolumeStatus struct {
+	// ObservedGeneration is the most recent generation observed by the controller.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Phase is a high-level summary of the TrashedVolume lifecycle state.
+	// +optional
+	Phase TrashedVolumePhase `json:"phase,omitempty"`
+
+	// ExpireAt is the effective expiration timestamp synced from the backing PersistentVolume.
+	// +optional
+	ExpireAt *metav1.Time `json:"expireAt,omitempty"`
+
+	// RestoreClaimName is the effective target PVC name when restoration is requested.
+	// +optional
+	RestoreClaimName string `json:"restoreClaimName,omitempty"`
+
+	// Message provides human-readable details about the current phase or policy feedback.
+	// +optional
+	Message string `json:"message,omitempty"`
+
+	// Conditions represent the latest available observations of the TrashedVolume's state.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=vt
 // +kubebuilder:printcolumn:name="Claim",type=string,JSONPath=".spec.claimName"
 // +kubebuilder:printcolumn:name="Capacity",type=string,JSONPath=".spec.capacity"
 // +kubebuilder:printcolumn:name="StorageClass",type=string,JSONPath=".spec.storageClassName"
-// +kubebuilder:printcolumn:name="Expires",type=string,JSONPath=".spec.expireAt"
-// +kubebuilder:printcolumn:name="Restore",type=boolean,JSONPath=".spec.restore"
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=".status.phase"
+// +kubebuilder:printcolumn:name="Expires",type=string,JSONPath=".status.expireAt"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=".metadata.creationTimestamp"
+// +kubebuilder:printcolumn:name="Volume",type=string,JSONPath=".spec.volumeName",priority=1
+// +kubebuilder:printcolumn:name="Target",type=string,JSONPath=".status.restoreClaimName",priority=1
+// +kubebuilder:printcolumn:name="Message",type=string,JSONPath=".status.message",priority=1
 
 // TrashedVolume represents a deleted PersistentVolumeClaim retained in the trash.
 type TrashedVolume struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec TrashedVolumeSpec `json:"spec"`
+	Spec   TrashedVolumeSpec   `json:"spec"`
+	Status TrashedVolumeStatus `json:"status,omitempty"`
 }
 
 // +kubebuilder:object:root=true

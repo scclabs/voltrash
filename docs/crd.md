@@ -2,9 +2,9 @@
 
 ## TrashedVolume（`voltrash.scclabs.dev/v1alpha1`）
 
-- **作用域**：Namespaced，简称 `vt`，无 `status` 子资源。
+- **作用域**：Namespaced，简称 `vt`，启用 `status` 子资源。
 - **命名规则**：`<claimName 截断>-<claimUID 前 8 位>`，总长度不超过 63 字符（合法 DNS-1123 Subdomain）。
-- **列表展示列**：`CLAIM`、`CAPACITY`、`STORAGECLASS`、`EXPIRES`、`RESTORE`、`AGE`。
+- **列表展示列**：默认显示 `CLAIM`、`CAPACITY`、`STORAGECLASS`、`PHASE`、`EXPIRES`、`AGE`；`-o wide` 额外显示 `VOLUME`、`TARGET`、`MESSAGE`。
 
 ```yaml
 apiVersion: voltrash.scclabs.dev/v1alpha1
@@ -24,8 +24,21 @@ spec:
   trashedAt: "2026-12-05T02:00:00Z"
   expireAt: "2026-12-12T02:00:00Z"
   # 以下字段由租户修改
-  restore: false            # 只能 false → true（CEL 禁止回退）
+  restore: false            # 只能 false → true（CEL 禁止回退，与 purge 互斥）
   restoreClaimName: ""      # 可选，DNS-1123 校验；未填时使用 claimName
+  purge: false              # 只能 false → true（CEL 禁止回退，与 restore 互斥）
+  extendUntil: null         # 可选，须晚于 spec.expireAt；受 --max-retention 约束且不缩短已有过期时间
+status:
+  observedGeneration: 1
+  phase: Trashed            # Trashed | Restoring | RestoreConflict | RestoreInvalid | PurgeDisabled
+  expireAt: "2026-12-12T02:00:00Z"
+  restoreClaimName: ""
+  message: ""
+  conditions:
+    - type: Ready
+      status: "True"
+      reason: Trashed
+      message: "Volume retained in trash until 2026-12-12T02:00:00Z"
 ```
 
 ### Spec 字段说明
@@ -39,21 +52,41 @@ spec:
 | `accessModes` | []PersistentVolumeAccessMode | 不可变（1..16） | 底层 PV 的访问模式 |
 | `volumeMode` | PersistentVolumeMode | 不可变（`Filesystem`/`Block`） | `Filesystem` 或 `Block` |
 | `trashedAt` | Time | 不可变 | 进入回收站的时间（RFC3339） |
-| `expireAt` | Time | 不可变 | 到期时间（RFC3339） |
-| `restore` | bool | 单向（`false → true`） | 设为 `true` 触发恢复；一经设置不可回退 |
+| `expireAt` | Time | 不可变 | 入站时的初始到期时间（RFC3339）；实际生效的过期时间见 `status.expireAt` |
+| `restore` | bool | 单向（`false → true`） | 设为 `true` 触发恢复；一经设置不可回退，与 `purge` 互斥 |
 | `restoreClaimName` | string | 可变（≤253） | 改名恢复时的目标 PVC 名称；省略时沿用 `claimName` |
+| `purge` | bool | 单向（`false → true`） | 设为 `true` 触发立即清空回收（需 `--allow-purge=true`）；不可回退，与 `restore` 互斥 |
+| `extendUntil` | Time | 可变（须 `> spec.expireAt`） | 请求将过期时间延后至指定 RFC3339 时间；受 `--max-retention` 上限约束，绝不缩短 PV 现有 `expire-at` |
+
+### Status 字段与阶段说明
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `observedGeneration` | int64 | 控制器已观测到的最新 `metadata.generation` |
+| `phase` | string | `Trashed`（回收站等待中）、`Restoring`（恢复重建 PVC 等待绑定）、`RestoreConflict`（目标 PVC 同名冲突）、`RestoreInvalid`（归属或命名空间校验失败）、`PurgeDisabled`（已禁用立即清空） |
+| `expireAt` | Time | 从底层 PV 同步的有效过期时间（包含延期与管理员手工调整） |
+| `restoreClaimName` | string | 恢复目标 PVC 名称 |
+| `message` | string | 当前阶段或策略拒绝原因（如冲突提示、超出最大保留期提示） |
+| `conditions` | []Condition | `Ready`（当前健康/等待状态）与 `RetentionExtended`（存在 `spec.extendUntil` 时汇报延期结果 `RetentionExtended` / `ExtendRejected`） |
 
 ### 常用操作
 
 ```bash
-# 查看当前命名空间回收站
+# 查看当前命名空间回收站（含 Phase 与有效过期时间）
 kubectl get vt
+kubectl get vt -o wide
 
 # 原名恢复
 kubectl patch vt <name> --type=merge -p '{"spec":{"restore":true}}'
 
 # 原名已被占用时改名恢复
 kubectl patch vt <name> --type=merge -p '{"spec":{"restore":true,"restoreClaimName":"data-0-old"}}'
+
+# 延长保留期（不超过 trashedAt + --max-retention）
+kubectl patch vt <name> --type=merge -p '{"spec":{"extendUntil":"2026-12-20T00:00:00Z"}}'
+
+# 立即清空 / 提前销毁回收站卷（需 --allow-purge=true）
+kubectl patch vt <name> --type=merge -p '{"spec":{"purge":true}}'
 
 # 跳过回收站直接硬删某个 PVC（给 PVC 或整个 Namespace 打标，待 PV 回收策略还原为 Delete 后再删）
 kubectl label pvc <name> voltrash.scclabs.dev/trash=skip
@@ -80,12 +113,19 @@ kubectl annotate ns <namespace> voltrash.scclabs.dev/retention=72h
 
 ## 事件（Events）
 
-控制器通过 `events.k8s.io/v1` 在 `TrashedVolume` 上发出以下 Warning 事件：
+控制器通过 `events.k8s.io/v1` 发出以下生命周期事件：
 
-| Reason | 触发条件 | 处理建议 |
-| --- | --- | --- |
-| `RestoreConflict` | 恢复目标 PVC 名称已存在其他 PVC（或处于 `Lost` 状态） | 删除冲突 PVC 或设置 `spec.restoreClaimName` 改名恢复 |
-| `RestoreInvalid` | `TrashedVolume` 与 PV 记录的命名空间 UID / 视图 UID / 规格不匹配 | 检查是否为伪造或过期重建的视图对象 |
+| Reason | 类型 | 关联对象 | 说明 |
+| --- | --- | --- | --- |
+| `Protected` / `Unprotected` | Normal | PV | 首次托管改为 `Retain` 或因 `trash=skip` 取消托管 |
+| `Trashed` | Normal | TrashedVolume（无视图时为 PV） | 卷进入回收站并记录过期时间 |
+| `InvalidRetention` | Warning | Namespace（关联 PV） | Namespace `retention` 注解格式非法，已回退默认保留期 |
+| `RetentionExtended` / `ExtendRejected` | Normal / Warning | TrashedVolume（关联 PV） | 延期成功或因超过 `--max-retention` 上限被拒绝 |
+| `Restoring` / `Restored` | Normal | TrashedVolume / PV | 已创建恢复 PVC 或恢复绑定完成 |
+| `RestoreConflict` | Warning | TrashedVolume（关联 PV） | 恢复目标 PVC 名称已存在其他 PVC（或处于 `Lost`/删除中状态），请删除冲突 PVC 或设置 `spec.restoreClaimName` |
+| `RestoreInvalid` / `PurgeInvalid` | Warning | TrashedVolume（关联 PV） | `TrashedVolume` 与 PV 记录的命名空间 UID / 视图 UID / 规格不匹配 |
+| `PurgeDisabled` / `Purged` | Warning / Normal | TrashedVolume / PV | 策略禁用立即清空，或已完成立即清空释放 |
+| `Expired` | Normal | PV | 保留期到期并还原原回收策略交由 CSI 清理 |
 
 ## 注意事项与行为边界
 

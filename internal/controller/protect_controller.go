@@ -22,6 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -33,7 +34,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/scclabs/voltrash/internal/metrics"
 	"github.com/scclabs/voltrash/internal/trash"
+)
+
+const (
+	eventReasonProtected   = "Protected"
+	eventReasonUnprotected = "Unprotected"
+	eventActionProtect     = "Protect"
+	eventActionUnprotect   = "Unprotect"
 )
 
 // ProtectReconciler proactively switches dynamically provisioned PersistentVolumes
@@ -45,7 +54,15 @@ type ProtectReconciler struct {
 	// when a trash=skip PVC disappears from the label-filtered cache. Falls
 	// back to Client when nil (e.g. unit tests).
 	APIReader               client.Reader
+	Recorder                events.EventRecorder
 	MaxConcurrentReconciles int
+}
+
+func (r *ProtectReconciler) recordNormal(regarding client.Object, reason, action, note string, args ...any) {
+	if r.Recorder == nil || regarding == nil {
+		return
+	}
+	r.Recorder.Eventf(regarding, nil, corev1.EventTypeNormal, reason, action, note, args...)
 }
 
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch
@@ -142,10 +159,15 @@ func (r *ProtectReconciler) managePV(ctx context.Context, pv *corev1.PersistentV
 		patch.Metadata.Annotations = ann
 	}
 
-	if _, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, patch); err != nil {
+	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, patch)
+	if err != nil {
 		return err
 	}
 	if !wasManaged {
+		metrics.RecordOperation(metrics.OpProtect, metrics.ResultSuccess)
+		r.recordNormal(updatedPV, eventReasonProtected, eventActionProtect,
+			"Protected PersistentVolume with Retain reclaim policy for claim %s/%s",
+			pv.Spec.ClaimRef.Namespace, pv.Spec.ClaimRef.Name)
 		logf.FromContext(ctx).Info("Protected PersistentVolume",
 			"name", pv.Name, "claim", pv.Spec.ClaimRef.Name, "namespace", pv.Spec.ClaimRef.Namespace)
 	}
@@ -156,6 +178,7 @@ func (r *ProtectReconciler) unmanagePV(ctx context.Context, pv *corev1.Persisten
 	if !trash.IsManaged(pv.Labels) || trash.IsTrashed(pv.Labels) {
 		return nil
 	}
+	restoredPolicy := trash.OriginalReclaimPolicy(pv.Annotations)
 	patch := pvMergePatch{
 		Metadata: pvMergeMetadata{
 			Labels: map[string]*string{
@@ -167,12 +190,16 @@ func (r *ProtectReconciler) unmanagePV(ctx context.Context, pv *corev1.Persisten
 			},
 		},
 		Spec: &pvMergeSpec{
-			PersistentVolumeReclaimPolicy: new(trash.OriginalReclaimPolicy(pv.Annotations)),
+			PersistentVolumeReclaimPolicy: new(restoredPolicy),
 		},
 	}
-	if _, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, patch); err != nil {
+	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, patch)
+	if err != nil {
 		return err
 	}
+	metrics.RecordOperation(metrics.OpUnprotect, metrics.ResultSuccess)
+	r.recordNormal(updatedPV, eventReasonUnprotected, eventActionUnprotect,
+		"Removed trash protection and restored reclaim policy %s", restoredPolicy)
 	logf.FromContext(ctx).Info("Removed trash protection from PersistentVolume",
 		"name", pv.Name, "claim", pv.Spec.ClaimRef.Name, "namespace", pv.Spec.ClaimRef.Namespace)
 	return nil
