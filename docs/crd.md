@@ -68,7 +68,6 @@ kubectl annotate ns <namespace> voltrash.scclabs.dev/retention=72h
 | --- | --- | --- |
 | Namespace Annotation | `voltrash.scclabs.dev/retention` | 覆盖该命名空间的回收站保留时长（支持 Go duration 如 `72h`、`168h` 或天单位如 `7d`、`1d12h`；非法或非正值回退全局默认） |
 | PVC / Namespace Label | `voltrash.scclabs.dev/trash=skip` | 跳过回收站：将托管 PV 恢复为原回收策略并取消托管 |
-| PVC Label | `voltrash.scclabs.dev/trash=true` | 旧版兼容：将 PVC 上的 `expire-at` / `trashed-at` 复制到 PV 后删除 PVC（`Pending` 状态直接删除） |
 | PV Label | `voltrash.scclabs.dev/managed=true` | 该 PV 由 `voltrash` 托管（已从 `Delete` 改为 `Retain`） |
 | PV Label | `voltrash.scclabs.dev/trash=true` | 该 PV 处于回收站中 |
 | PV Annotation | `voltrash.scclabs.dev/original-reclaim-policy` | 托管前的回收策略 |
@@ -84,4 +83,3 @@ kubectl annotate ns <namespace> voltrash.scclabs.dev/retention=72h
 - **恢复后的 PVC 元数据**：恢复所需规格（容量、`storageClassName`、`accessModes`、`volumeMode`）均来自底层 PV，重建出的 PVC 不保留原 PVC 的自定义 labels 与 annotations。
 - **配额影响**：`Released` 状态的 PV 不计入命名空间 `ResourceQuota`，回收站中的卷不占用 PVC 存储配额。
 - **已知窗口期**：新建 PV 从绑定到被控制器标记托管之间存在短暂窗口，期间删除仍会按原策略硬删；打 `trash=skip` 与立即删除并存时若产生竞争，数据仍会偏向安全方向进入回收站。
-- **从 0.4.x 升级（破坏性变更）**：存量带 `voltrash.scclabs.dev/trash=true` 标签的 PVC 会自动保留原 `expire-at` 并迁入新流程；恢复方式由“移除 PVC 标签”变更为设置 `TrashedVolume.spec.restore=true`。

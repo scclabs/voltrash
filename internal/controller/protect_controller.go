@@ -44,12 +44,12 @@ type ProtectReconciler struct {
 	MaxConcurrentReconciles int
 }
 
-// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 
 // Reconcile ensures a Bound PVC's backing PersistentVolume is protected (or
-// unmanaged when opted out via trash=skip) and migrates legacy trash=true PVCs.
+// unmanaged when opted out via trash=skip).
 func (r *ProtectReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	res, err := r.reconcile(ctx, req)
 	if apierrors.IsConflict(err) {
@@ -60,8 +60,6 @@ func (r *ProtectReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 }
 
 func (r *ProtectReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	pvc := &corev1.PersistentVolumeClaim{}
 	if err := r.Get(ctx, req.NamespacedName, pvc); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -71,15 +69,6 @@ func (r *ProtectReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
-		if trash.IsTrashed(pvc.Labels) {
-			deleted, err := deleteWithPreconditions(ctx, r.Client, pvc, true)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			if deleted {
-				log.Info("Deleted pending legacy trashed PersistentVolumeClaim", "name", pvc.Name, "namespace", pvc.Namespace)
-			}
-		}
 		return ctrl.Result{}, nil
 	}
 
@@ -116,27 +105,6 @@ func (r *ProtectReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 	}
 
-	if !trash.IsTrashed(pvc.Labels) {
-		return ctrl.Result{}, nil
-	}
-	if trash.IsManaged(pv.Labels) {
-		return ctrl.Result{}, r.migrateLegacyTrashedPVC(ctx, pvc, pv)
-	}
-	// A legacy trashed PVC whose volume voltrash does not manage (static Retain
-	// volume or opted-out namespace) keeps its legacy semantics: it is deleted
-	// once its expiry passes.
-	if expire, ok := trash.ExpireAt(pvc); ok {
-		if wait := time.Until(expire); wait > 0 {
-			return ctrl.Result{RequeueAfter: wait}, nil
-		}
-	}
-	deleted, err := deleteWithPreconditions(ctx, r.Client, pvc, true)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if deleted {
-		log.Info("Deleted expired legacy trashed PersistentVolumeClaim", "name", pvc.Name, "namespace", pvc.Namespace, "volume", pv.Name)
-	}
 	return ctrl.Result{}, nil
 }
 
@@ -203,51 +171,8 @@ func (r *ProtectReconciler) unmanagePV(ctx context.Context, pv *corev1.Persisten
 	return nil
 }
 
-func (r *ProtectReconciler) migrateLegacyTrashedPVC(ctx context.Context, pvc *corev1.PersistentVolumeClaim, pv *corev1.PersistentVolume) error {
-	log := logf.FromContext(ctx)
-	orig := pv.DeepCopy()
-	changed := false
-	if pv.Annotations == nil {
-		pv.Annotations = map[string]string{}
-	}
-	if expire, ok := trash.ExpireAt(pvc); ok && pv.Annotations[trash.AnnotationExpireAt] == "" {
-		pv.Annotations[trash.AnnotationExpireAt] = expire.UTC().Format(time.RFC3339)
-		changed = true
-	}
-	if raw := pvc.Annotations[trash.AnnotationTrashedAt]; raw != "" && pv.Annotations[trash.AnnotationTrashedAt] == "" {
-		pv.Annotations[trash.AnnotationTrashedAt] = raw
-		changed = true
-	}
-	if changed {
-		if err := patchPV(ctx, r.Client, orig, pv); err != nil {
-			return err
-		}
-	}
-	deleted, err := deleteWithPreconditions(ctx, r.Client, pvc, true)
-	if err != nil {
-		return err
-	}
-	if deleted {
-		log.Info("Deleted legacy trashed PersistentVolumeClaim", "name", pvc.Name, "namespace", pvc.Namespace, "volume", pv.Name)
-	}
-	return nil
-}
-
 func patchPV(ctx context.Context, c client.Client, orig, pv *corev1.PersistentVolume) error {
 	return c.Patch(ctx, pv, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}))
-}
-
-func deleteWithPreconditions(ctx context.Context, c client.Client, obj client.Object, ignoreConflict bool) (bool, error) {
-	uid := obj.GetUID()
-	rv := obj.GetResourceVersion()
-	err := c.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &rv})
-	if apierrors.IsNotFound(err) || (ignoreConflict && apierrors.IsConflict(err)) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 func (r *ProtectReconciler) claimsInNamespace(ctx context.Context, o client.Object) []reconcile.Request {
@@ -273,21 +198,13 @@ func isPVCRelevant(pvc *corev1.PersistentVolumeClaim) bool {
 	if !pvc.DeletionTimestamp.IsZero() {
 		return false
 	}
-	return (pvc.Status.Phase == corev1.ClaimBound && pvc.Spec.VolumeName != "") || trash.IsTrashed(pvc.Labels)
+	return pvc.Status.Phase == corev1.ClaimBound && pvc.Spec.VolumeName != ""
 }
 
 func pvcChangedRelevant(oldPVC, newPVC *corev1.PersistentVolumeClaim) bool {
-	if oldPVC.Status.Phase != newPVC.Status.Phase ||
+	return oldPVC.Status.Phase != newPVC.Status.Phase ||
 		oldPVC.Spec.VolumeName != newPVC.Spec.VolumeName ||
-		trash.IsSkipped(oldPVC.Labels) != trash.IsSkipped(newPVC.Labels) ||
-		trash.IsTrashed(oldPVC.Labels) != trash.IsTrashed(newPVC.Labels) {
-		return true
-	}
-	if trash.IsTrashed(newPVC.Labels) {
-		return oldPVC.Annotations[trash.AnnotationExpireAt] != newPVC.Annotations[trash.AnnotationExpireAt] ||
-			oldPVC.Labels[trash.AnnotationExpireAt] != newPVC.Labels[trash.AnnotationExpireAt]
-	}
-	return false
+		trash.IsSkipped(oldPVC.Labels) != trash.IsSkipped(newPVC.Labels)
 }
 
 func maxConcurrent(n int) int {

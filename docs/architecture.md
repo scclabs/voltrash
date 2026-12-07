@@ -33,7 +33,7 @@ PV 进入 Released
 - **Pod 占用保护**：交由 Kubernetes 原生 `kubernetes.io/pvc-protection` 处理，无需额外的 Pod Watch 或准入策略。
 - **一次性视图与防越权恢复**：每个进入回收站的 PV 仅尝试创建一次 `TrashedVolume` 并记录 `namespace-uid` 与 `trashed-volume-uid`；恢复时双重校验命名空间 UID 与视图 UID，若命名空间被删后重建同名命名空间（UID 不同）或伪造替换 `TrashedVolume`，一律拒绝恢复；重建 PVC 规格直接取自权威 `PV.Spec`，防止规格伪造。
 - **单向恢复**：`TrashedVolume.spec.restore` 一经设为 `true` 不可回退（CEL 校验），且恢复中的卷不会被到期清理误删。
-- **前置条件安全删除**：删除 `TrashedVolume` 或旧版兼容 `trash=true` PVC 时均携带 UID 与 ResourceVersion 前置条件。
+- **前置条件安全删除**：删除 `TrashedVolume` 或改名恢复产生的旧未绑定 PVC 时均携带 UID 与 ResourceVersion 前置条件。
 - **故障安全**：控制器宕机、升级或被卸载时，托管 PV 保持 `Retain`，不会阻塞任何 PVC 或 Namespace 的删除，也不会误删数据。
 
 ## 保留期解析顺序

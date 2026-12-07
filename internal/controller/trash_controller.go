@@ -57,6 +57,7 @@ type TrashReconciler struct {
 	MaxConcurrentReconciles int
 }
 
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=voltrash.scclabs.dev,resources=trashedvolumes,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
@@ -620,6 +621,19 @@ func (r *TrashReconciler) reconcileExpiry(ctx context.Context, pv *corev1.Persis
 		"name", pv.Name,
 		"reclaimPolicy", pv.Spec.PersistentVolumeReclaimPolicy)
 	return ctrl.Result{}, nil
+}
+
+func deleteWithPreconditions(ctx context.Context, c client.Client, obj client.Object, ignoreConflict bool) (bool, error) {
+	uid := obj.GetUID()
+	rv := obj.GetResourceVersion()
+	err := c.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &rv})
+	if apierrors.IsNotFound(err) || (ignoreConflict && apierrors.IsConflict(err)) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (r *TrashReconciler) byTrashedVolume(_ context.Context, o client.Object) []reconcile.Request {

@@ -24,8 +24,8 @@ const (
 	// changed from Delete to Retain.
 	LabelManaged = "voltrash.scclabs.dev/managed"
 
-	// LabelTrash marks a volume in the trash ("true" on a PV, or legacy on a
-	// PVC) or opts a PVC/Namespace out of the trash ("skip").
+	// LabelTrash marks a PersistentVolume in the trash ("true") or opts a
+	// PVC/Namespace out of the trash ("skip").
 	LabelTrash = "voltrash.scclabs.dev/trash"
 
 	// ValueTrue is the enabled label value.
@@ -42,8 +42,7 @@ const (
 	AnnotationOriginalReclaimPolicy = "voltrash.scclabs.dev/original-reclaim-policy"
 	// AnnotationTrashedAt records when a volume entered the trash (RFC3339).
 	AnnotationTrashedAt = "voltrash.scclabs.dev/trashed-at"
-	// AnnotationExpireAt records when a trashed volume expires (RFC3339 in
-	// annotations, or compact 20060102T150405Z when set as a legacy PVC label).
+	// AnnotationExpireAt records when a trashed volume expires (RFC3339).
 	AnnotationExpireAt = "voltrash.scclabs.dev/expire-at"
 	// AnnotationTrashedVolume records the TrashedVolume name created for a PV.
 	// Its presence prevents recreating a TrashedVolume if the original is lost.
@@ -66,10 +65,9 @@ const (
 	// TrashedVolume views that no live Kubernetes object can match.
 	AbandonedUID types.UID = "00000000-0000-0000-0000-000000000000"
 
-	dayDuration            = 24 * time.Hour
-	compactTimestampLayout = "20060102T150405Z"
-	maxTrashedVolumeName   = 63
-	uidSuffixLength        = 8
+	dayDuration          = 24 * time.Hour
+	maxTrashedVolumeName = 63
+	uidSuffixLength      = 8
 )
 
 // IsManaged reports whether the labels mark a PersistentVolume as managed by voltrash.
@@ -90,23 +88,6 @@ func IsSkipped(labels map[string]string) bool {
 // ExpireAtFrom parses the RFC3339 expiry timestamp from annotations.
 func ExpireAtFrom(annotations map[string]string) (time.Time, bool) {
 	if raw := annotations[AnnotationExpireAt]; raw != "" {
-		if t, err := time.Parse(time.RFC3339, raw); err == nil {
-			return t, true
-		}
-	}
-	return time.Time{}, false
-}
-
-// ExpireAt returns when a legacy trashed PVC expires from either its annotation
-// (RFC3339) or its label (compact UTC timestamp or RFC3339).
-func ExpireAt(pvc *corev1.PersistentVolumeClaim) (time.Time, bool) {
-	if t, ok := ExpireAtFrom(pvc.Annotations); ok {
-		return t, true
-	}
-	if raw := pvc.Labels[AnnotationExpireAt]; raw != "" {
-		if t, err := time.Parse(compactTimestampLayout, raw); err == nil {
-			return t, true
-		}
 		if t, err := time.Parse(time.RFC3339, raw); err == nil {
 			return t, true
 		}
