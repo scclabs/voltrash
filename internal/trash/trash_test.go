@@ -337,3 +337,121 @@ func TestRetention(t *testing.T) {
 		})
 	}
 }
+
+func TestIsReservedMetadataKey(t *testing.T) {
+	tests := []struct {
+		key  string
+		want bool
+	}{
+		{"", true},
+		{"voltrash.scclabs.dev/trash", true},
+		{"voltrash.scclabs.dev/restored-from", true},
+		{"kubernetes.io/metadata.name", true},
+		{"k8s.io/foo", true},
+		{"pv.kubernetes.io/bind-completed", true},
+		{"volume.kubernetes.io/storage-provisioner", true},
+		{"volume.beta.kubernetes.io/storage-class", true},
+		{"app.kubernetes.io/name", false},
+		{"app.kubernetes.io/managed-by", false},
+		{"team", false},
+		{"example.com/owner", false},
+	}
+	for _, tt := range tests {
+		if got := IsReservedMetadataKey(tt.key); got != tt.want {
+			t.Errorf("IsReservedMetadataKey(%q) = %v, want %v", tt.key, got, tt.want)
+		}
+	}
+}
+
+func TestParseRetentionAnnotation(t *testing.T) {
+	d, present, raw, err := ParseRetentionAnnotation(nil)
+	if present || d != 0 || raw != "" || err != nil {
+		t.Fatalf("nil annotations = (%v, %v, %q, %v), want (0, false, \"\", nil)", d, present, raw, err)
+	}
+	d, present, raw, err = ParseRetentionAnnotation(map[string]string{AnnotationRetention: "2d12h"})
+	if !present || err != nil || d != 60*time.Hour || raw != "2d12h" {
+		t.Fatalf("valid annotation = (%v, %v, %q, %v), want (60h, true, 2d12h, nil)", d, present, raw, err)
+	}
+	_, present, raw, err = ParseRetentionAnnotation(map[string]string{AnnotationRetention: "bogus"})
+	if !present || err == nil || raw != "bogus" {
+		t.Fatalf("invalid annotation = (present=%v, raw=%q, err=%v), want (true, bogus, non-nil)", present, raw, err)
+	}
+}
+
+func TestParseAllowPurgeAnnotation(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		wantAllowed bool
+		wantPresent bool
+		wantErr     bool
+	}{
+		{"absent", nil, true, false, false},
+		{"true", map[string]string{AnnotationAllowPurge: "true"}, true, true, false},
+		{"false", map[string]string{AnnotationAllowPurge: "false"}, false, true, false},
+		{"empty fails closed", map[string]string{AnnotationAllowPurge: ""}, false, true, true},
+		{"invalid fails closed", map[string]string{AnnotationAllowPurge: "yes"}, false, true, true},
+		{"uppercase fails closed", map[string]string{AnnotationAllowPurge: "TRUE"}, false, true, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			allowed, present, _, err := ParseAllowPurgeAnnotation(tt.annotations)
+			if allowed != tt.wantAllowed || present != tt.wantPresent || (err != nil) != tt.wantErr {
+				t.Fatalf("ParseAllowPurgeAnnotation() = (allowed=%v, present=%v, err=%v), want (%v, %v, err=%v)",
+					allowed, present, err, tt.wantAllowed, tt.wantPresent, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestParseQuotaHelpers(t *testing.T) {
+	if v, err := ParseMaxTrashedVolumes("0"); err != nil || v != 0 {
+		t.Fatalf("ParseMaxTrashedVolumes(0) = (%d, %v), want (0, nil)", v, err)
+	}
+	if v, err := ParseMaxTrashedVolumes(" 25 "); err != nil || v != 25 {
+		t.Fatalf("ParseMaxTrashedVolumes(25) = (%d, %v), want (25, nil)", v, err)
+	}
+	for _, bad := range []string{"", "   ", "-1", "abc", "1.5"} {
+		if _, err := ParseMaxTrashedVolumes(bad); err == nil {
+			t.Errorf("ParseMaxTrashedVolumes(%q) succeeded unexpectedly", bad)
+		}
+	}
+
+	if b, err := ParseMaxTrashedBytes("0"); err != nil || b != 0 {
+		t.Fatalf("ParseMaxTrashedBytes(0) = (%d, %v), want (0, nil)", b, err)
+	}
+	if b, err := ParseMaxTrashedBytes("10Gi"); err != nil || b != 10*1024*1024*1024 {
+		t.Fatalf("ParseMaxTrashedBytes(10Gi) = (%d, %v), want (10Gi, nil)", b, err)
+	}
+	for _, bad := range []string{"", "   ", "-5Gi", "500m", "bogus", "999999999999999Ei"} {
+		if _, err := ParseMaxTrashedBytes(bad); err == nil {
+			t.Errorf("ParseMaxTrashedBytes(%q) succeeded unexpectedly", bad)
+		}
+	}
+
+	if p, err := ParseQuotaExceededPolicy("skip"); err != nil || p != QuotaPolicySkip {
+		t.Fatalf("ParseQuotaExceededPolicy(skip) = (%q, %v)", p, err)
+	}
+	if p, err := ParseQuotaExceededPolicy(" evict-oldest "); err != nil || p != QuotaPolicyEvictOldest {
+		t.Fatalf("ParseQuotaExceededPolicy(evict-oldest) = (%q, %v)", p, err)
+	}
+	if _, err := ParseQuotaExceededPolicy("drop"); err == nil {
+		t.Fatal("ParseQuotaExceededPolicy(drop) succeeded unexpectedly")
+	}
+}
+
+func TestParseCSVSet(t *testing.T) {
+	if got := ParseCSVSet("  "); got != nil {
+		t.Fatalf("ParseCSVSet(blank) = %v, want nil", got)
+	}
+	got := ParseCSVSet(" fast , standard, ,fast ")
+	if len(got) != 2 {
+		t.Fatalf("ParseCSVSet len = %d, want 2 (%v)", len(got), got)
+	}
+	if _, ok := got["fast"]; !ok {
+		t.Error("expected fast in set")
+	}
+	if _, ok := got["standard"]; !ok {
+		t.Error("expected standard in set")
+	}
+}

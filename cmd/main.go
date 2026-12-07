@@ -23,12 +23,17 @@ import (
 	"context"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"math"
 	"os"
+	"strings"
+	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -53,45 +58,153 @@ func init() {
 	utilruntime.Must(corev1.AddToScheme(scheme))
 	utilruntime.Must(eventsv1.AddToScheme(scheme))
 	utilruntime.Must(coordinationv1.AddToScheme(scheme))
+	utilruntime.Must(storagev1.AddToScheme(scheme))
 	utilruntime.Must(voltrashv1alpha1.AddToScheme(scheme))
 }
 
-func main() {
-	var metricsAddr string
-	var probeAddr string
-	var defaultRetentionRaw string
-	var maxRetentionRaw string
-	var allowPurge bool
-	var enableLeaderElection bool
-	var secureMetrics bool
-	var enableHTTP2 bool
-	var kubeAPIQPS float64
-	var kubeAPIBurst int
-	var maxConcurrentReconciles int
-	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
-		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
-	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
-	flag.StringVar(&defaultRetentionRaw, "default-retention", "168h",
-		"Default retention duration for trashed volumes when not overridden by Namespace annotation "+
-			trash.AnnotationRetention+" (e.g. 168h, 7d).")
-	flag.StringVar(&maxRetentionRaw, "max-retention", "720h",
-		"Maximum total retention duration from trashedAt allowed via TrashedVolume.spec.extendUntil "+
-			"(e.g. 720h, 30d; set to 0 to disable the limit).")
-	flag.BoolVar(&allowPurge, "allow-purge", true,
+type managerFlags struct {
+	metricsAddr              string
+	probeAddr                string
+	defaultRetentionRaw      string
+	maxRetentionRaw          string
+	allowPurge               bool
+	pauseExpiry              bool
+	expiringSoonThresholdRaw string
+	includeStorageClassesRaw string
+	excludeStorageClassesRaw string
+	excludeNamespacesRaw     string
+	namespaceSelectorRaw     string
+	maxTrashedVolumesPerNS   int
+	maxTrashedBytesPerNSRaw  string
+	quotaExceededPolicyRaw   string
+	enableLeaderElection     bool
+	secureMetrics            bool
+	enableHTTP2              bool
+	kubeAPIQPS               float64
+	kubeAPIBurst             int
+	maxConcurrentReconciles  int
+}
+
+type parsedConfig struct {
+	defaultRetention       time.Duration
+	maxRetention           time.Duration
+	expiringSoonThreshold  time.Duration
+	includeStorageClasses  map[string]struct{}
+	excludeStorageClasses  map[string]struct{}
+	excludeNamespaces      map[string]struct{}
+	namespaceSelector      labels.Selector
+	maxTrashedVolumesPerNS int
+	maxTrashedBytesPerNS   int64
+	quotaExceededPolicy    string
+}
+
+func bindFlags(f *managerFlags) {
+	flag.StringVar(&f.metricsAddr, "metrics-bind-address", "0",
+		"The address the metrics endpoint binds to. "+
+			"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
+	flag.StringVar(&f.probeAddr, "health-probe-bind-address", ":8081",
+		"The address the probe endpoint binds to.")
+	flag.StringVar(&f.defaultRetentionRaw, "default-retention", "168h",
+		"Default retention duration for trashed volumes when not overridden by Namespace or StorageClass "+
+			"annotation "+trash.AnnotationRetention+" (e.g. 168h, 7d).")
+	flag.StringVar(&f.maxRetentionRaw, "max-retention", "720h",
+		"Maximum total retention duration from trashedAt allowed via annotations or "+
+			"TrashedVolume.spec.extendUntil (e.g. 720h, 30d; set to 0 to disable the limit).")
+	flag.BoolVar(&f.allowPurge, "allow-purge", true,
 		"Allow immediate reclamation of trashed volumes when TrashedVolume.spec.purge is set to true.")
-	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
+	flag.BoolVar(&f.pauseExpiry, "pause-expiry", false,
+		"Pause automatic expiration reclamation while keeping protection, intake, restore, extend, and purge active.")
+	flag.StringVar(&f.expiringSoonThresholdRaw, "expiring-soon-threshold", "24h",
+		"Lead time before expiration to emit ExpiringSoon warnings and metrics (e.g. 24h, 2d; 0 disables).")
+	flag.StringVar(&f.includeStorageClassesRaw, "include-storage-classes", "",
+		"Comma-separated list of StorageClass names to protect (empty protects all unless excluded).")
+	flag.StringVar(&f.excludeStorageClassesRaw, "exclude-storage-classes", "",
+		"Comma-separated list of StorageClass names excluded from protection (takes precedence over include).")
+	flag.StringVar(&f.excludeNamespacesRaw, "exclude-namespaces", "",
+		"Comma-separated list of Namespace names excluded from protection.")
+	flag.StringVar(&f.namespaceSelectorRaw, "namespace-selector", "",
+		"Kubernetes label selector matching Namespaces eligible for protection "+
+			"(e.g. voltrash.scclabs.dev/enabled=true).")
+	flag.IntVar(&f.maxTrashedVolumesPerNS, "max-trashed-volumes-per-namespace", 0,
+		"Maximum number of trashed volumes allowed per Namespace (0 disables the limit).")
+	flag.StringVar(&f.maxTrashedBytesPerNSRaw, "max-trashed-bytes-per-namespace", "0",
+		"Maximum total storage capacity of trashed volumes per Namespace as a Kubernetes Quantity "+
+			"(e.g. 500Gi; 0 disables).")
+	flag.StringVar(&f.quotaExceededPolicyRaw, "quota-exceeded-policy", trash.QuotaPolicySkip,
+		"Action when a Namespace trash quota would be exceeded on intake: skip or evict-oldest.")
+	flag.BoolVar(&f.enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
-	flag.BoolVar(&secureMetrics, "metrics-secure", true,
-		"If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
-	flag.BoolVar(&enableHTTP2, "enable-http2", false,
-		"If set, HTTP/2 will be enabled for the metrics server")
-	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50,
+	flag.BoolVar(&f.secureMetrics, "metrics-secure", true,
+		"If set, the metrics endpoint is served securely via HTTPS. "+
+			"Use --metrics-secure=false to use HTTP instead.")
+	flag.BoolVar(&f.enableHTTP2, "enable-http2", false,
+		"If set, HTTP/2 will be enabled for the metrics server.")
+	flag.Float64Var(&f.kubeAPIQPS, "kube-api-qps", 50,
 		"Maximum sustained QPS to the Kubernetes API server from the controller client.")
-	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 100,
+	flag.IntVar(&f.kubeAPIBurst, "kube-api-burst", 100,
 		"Maximum burst for throttle to the Kubernetes API server from the controller client.")
-	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 8,
+	flag.IntVar(&f.maxConcurrentReconciles, "max-concurrent-reconciles", 8,
 		"Maximum number of concurrent reconciles per controller.")
+}
+
+func validateFlags(f *managerFlags) (parsedConfig, error) {
+	var cfg parsedConfig
+	var err error
+
+	cfg.defaultRetention, err = trash.ParseDuration(f.defaultRetentionRaw)
+	if err != nil {
+		return cfg, fmt.Errorf("invalid --default-retention %q: %w", f.defaultRetentionRaw, err)
+	}
+	cfg.maxRetention, err = trash.ParseNonNegativeDuration(f.maxRetentionRaw)
+	if err != nil {
+		return cfg, fmt.Errorf("invalid --max-retention %q: %w", f.maxRetentionRaw, err)
+	}
+	cfg.expiringSoonThreshold, err = trash.ParseNonNegativeDuration(f.expiringSoonThresholdRaw)
+	if err != nil {
+		return cfg, fmt.Errorf("invalid --expiring-soon-threshold %q: %w", f.expiringSoonThresholdRaw, err)
+	}
+	if selRaw := strings.TrimSpace(f.namespaceSelectorRaw); selRaw != "" {
+		cfg.namespaceSelector, err = labels.Parse(selRaw)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid --namespace-selector %q: %w", f.namespaceSelectorRaw, err)
+		}
+	}
+	if f.maxTrashedVolumesPerNS < 0 {
+		return cfg, fmt.Errorf("invalid --max-trashed-volumes-per-namespace %d: must be non-negative",
+			f.maxTrashedVolumesPerNS)
+	}
+	cfg.maxTrashedVolumesPerNS = f.maxTrashedVolumesPerNS
+
+	cfg.maxTrashedBytesPerNS, err = trash.ParseMaxTrashedBytes(f.maxTrashedBytesPerNSRaw)
+	if err != nil {
+		return cfg, fmt.Errorf("invalid --max-trashed-bytes-per-namespace %q: %w",
+			f.maxTrashedBytesPerNSRaw, err)
+	}
+	cfg.quotaExceededPolicy, err = trash.ParseQuotaExceededPolicy(f.quotaExceededPolicyRaw)
+	if err != nil {
+		return cfg, fmt.Errorf("invalid --quota-exceeded-policy %q: %w", f.quotaExceededPolicyRaw, err)
+	}
+	if math.IsNaN(f.kubeAPIQPS) || math.IsInf(f.kubeAPIQPS, 0) || f.kubeAPIQPS <= 0 {
+		return cfg, fmt.Errorf("invalid --kube-api-qps %v: must be positive and finite", f.kubeAPIQPS)
+	}
+	if f.kubeAPIBurst <= 0 {
+		return cfg, fmt.Errorf("invalid --kube-api-burst %d: must be positive", f.kubeAPIBurst)
+	}
+	if f.maxConcurrentReconciles < 1 {
+		return cfg, fmt.Errorf("invalid --max-concurrent-reconciles %d: must be at least 1",
+			f.maxConcurrentReconciles)
+	}
+
+	cfg.includeStorageClasses = trash.ParseCSVSet(f.includeStorageClassesRaw)
+	cfg.excludeStorageClasses = trash.ParseCSVSet(f.excludeStorageClassesRaw)
+	cfg.excludeNamespaces = trash.ParseCSVSet(f.excludeNamespacesRaw)
+	return cfg, nil
+}
+
+func main() {
+	var f managerFlags
+	bindFlags(&f)
 	opts := zap.Options{
 		Development: false,
 	}
@@ -100,31 +213,18 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
-	defaultRetention, err := trash.ParseDuration(defaultRetentionRaw)
+	cfg, err := validateFlags(&f)
 	if err != nil {
-		setupLog.Error(err, "Invalid --default-retention value", "value", defaultRetentionRaw)
+		setupLog.Error(err, "Invalid manager flag configuration")
 		os.Exit(1)
 	}
-	maxRetention, err := trash.ParseNonNegativeDuration(maxRetentionRaw)
-	if err != nil {
-		setupLog.Error(err, "Invalid --max-retention value", "value", maxRetentionRaw)
-		os.Exit(1)
-	}
-	if maxRetention > 0 && defaultRetention > maxRetention {
+	if cfg.maxRetention > 0 && cfg.defaultRetention > cfg.maxRetention {
 		setupLog.Info("Raised effective max retention to match default retention",
-			"maxRetention", maxRetention.String(), "defaultRetention", defaultRetention.String())
+			"maxRetention", cfg.maxRetention.String(),
+			"defaultRetention", cfg.defaultRetention.String())
 	}
-	if math.IsNaN(kubeAPIQPS) || math.IsInf(kubeAPIQPS, 0) || kubeAPIQPS <= 0 {
-		setupLog.Error(nil, "Invalid --kube-api-qps value; must be positive and finite", "value", kubeAPIQPS)
-		os.Exit(1)
-	}
-	if kubeAPIBurst <= 0 {
-		setupLog.Error(nil, "Invalid --kube-api-burst value; must be positive", "value", kubeAPIBurst)
-		os.Exit(1)
-	}
-	if maxConcurrentReconciles < 1 {
-		setupLog.Error(nil, "Invalid --max-concurrent-reconciles value; must be at least 1", "value", maxConcurrentReconciles)
-		os.Exit(1)
+	if f.pauseExpiry {
+		setupLog.Info("Automatic expiration reclamation is paused by operator configuration")
 	}
 
 	// HTTP/2 is disabled unless asked for, to be safe from the HTTP/2 Stream
@@ -132,7 +232,7 @@ func main() {
 	// - https://github.com/advisories/GHSA-qppj-fm5r-hxr3
 	// - https://github.com/advisories/GHSA-4374-p667-p6c8
 	var tlsOpts []func(*tls.Config)
-	if !enableHTTP2 {
+	if !f.enableHTTP2 {
 		tlsOpts = append(tlsOpts, func(c *tls.Config) {
 			setupLog.Info("Disabling HTTP/2")
 			c.NextProtos = []string{"http/1.1"}
@@ -140,26 +240,26 @@ func main() {
 	}
 
 	metricsServerOptions := metricsserver.Options{
-		BindAddress:   metricsAddr,
-		SecureServing: secureMetrics,
+		BindAddress:   f.metricsAddr,
+		SecureServing: f.secureMetrics,
 		TLSOpts:       tlsOpts,
 	}
-	if secureMetrics {
+	if f.secureMetrics {
 		// Protects the metrics endpoint with authn/authz; see
 		// https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/metrics/filters
 		metricsServerOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
 	}
 
 	restCfg := ctrl.GetConfigOrDie()
-	restCfg.QPS = float32(kubeAPIQPS)
-	restCfg.Burst = kubeAPIBurst
+	restCfg.QPS = float32(f.kubeAPIQPS)
+	restCfg.Burst = f.kubeAPIBurst
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
-		Cache:                  controller.CacheOptions(),
+		Cache:                  controller.CacheOptions(controller.WithNamespaceSelector(cfg.namespaceSelector)),
 		Metrics:                metricsServerOptions,
-		HealthProbeBindAddress: probeAddr,
-		LeaderElection:         enableLeaderElection,
+		HealthProbeBindAddress: f.probeAddr,
+		LeaderElection:         f.enableLeaderElection,
 		LeaderElectionID:       "voltrash.scclabs.dev",
 	})
 	if err != nil {
@@ -171,25 +271,38 @@ func main() {
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
 		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/protect"),
-		MaxConcurrentReconciles: maxConcurrentReconciles,
+		MaxConcurrentReconciles: f.maxConcurrentReconciles,
+		IncludeStorageClasses:   cfg.includeStorageClasses,
+		ExcludeStorageClasses:   cfg.excludeStorageClasses,
+		ExcludeNamespaces:       cfg.excludeNamespaces,
+		NamespaceSelector:       cfg.namespaceSelector,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "voltrash-protect")
 		os.Exit(1)
 	}
 	if err := (&controller.TrashReconciler{
-		Client:                  mgr.GetClient(),
-		APIReader:               mgr.GetAPIReader(),
-		DefaultRetention:        defaultRetention,
-		MaxRetention:            maxRetention,
-		AllowPurge:              allowPurge,
-		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
-		MaxConcurrentReconciles: maxConcurrentReconciles,
+		Client:                        mgr.GetClient(),
+		APIReader:                     mgr.GetAPIReader(),
+		DefaultRetention:              cfg.defaultRetention,
+		MaxRetention:                  cfg.maxRetention,
+		AllowPurge:                    f.allowPurge,
+		PauseExpiry:                   f.pauseExpiry,
+		ExpiringSoonThreshold:         cfg.expiringSoonThreshold,
+		MaxTrashedVolumesPerNamespace: cfg.maxTrashedVolumesPerNS,
+		MaxTrashedBytesPerNamespace:   cfg.maxTrashedBytesPerNS,
+		QuotaExceededPolicy:           cfg.quotaExceededPolicy,
+		Recorder:                      mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
+		MaxConcurrentReconciles:       f.maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "voltrash-trash")
 		os.Exit(1)
 	}
 
-	collector := metrics.NewCollector(mgr.Elected())
+	collector := metrics.NewCollector(
+		mgr.Elected(),
+		metrics.WithExpiryPaused(f.pauseExpiry),
+		metrics.WithExpiringSoonThreshold(cfg.expiringSoonThreshold),
+	)
 	if err := collector.SetupWithCache(context.Background(), mgr.GetCache()); err != nil {
 		setupLog.Error(err, "Failed to set up metrics collector")
 		os.Exit(1)

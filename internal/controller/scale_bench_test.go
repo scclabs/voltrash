@@ -26,6 +26,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
@@ -44,6 +45,9 @@ func benchScheme(b *testing.B) *k8sruntime.Scheme {
 	b.Helper()
 	s := k8sruntime.NewScheme()
 	if err := corev1.AddToScheme(s); err != nil {
+		b.Fatal(err)
+	}
+	if err := storagev1.AddToScheme(s); err != nil {
 		b.Fatal(err)
 	}
 	if err := voltrashv1alpha1.AddToScheme(s); err != nil {

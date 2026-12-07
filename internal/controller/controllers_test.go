@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -24,6 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -41,7 +44,10 @@ const (
 )
 
 func createBoundPair(ns, claimName, pvName string, policy corev1.PersistentVolumeReclaimPolicy) *corev1.PersistentVolumeClaim {
-	sc := "standard"
+	return createBoundPairWithSC(ns, claimName, pvName, "standard", policy)
+}
+
+func createBoundPairWithSC(ns, claimName, pvName, sc string, policy corev1.PersistentVolumeReclaimPolicy) *corev1.PersistentVolumeClaim {
 	vm := corev1.PersistentVolumeFilesystem
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: ns},
@@ -1023,6 +1029,217 @@ var _ = Describe("voltrash controllers", func() {
 					}
 				}
 				g.Expect(found).To(BeTrue())
+			}, timeout, interval).Should(Succeed())
+		})
+	})
+
+	Context("storageclass scope, retention cap, allow-purge, quota, and restore metadata", func() {
+		It("unmanages and re-protects Bound PVs when StorageClass trash=skip toggles", func() {
+			sc := &storagev1.StorageClass{
+				ObjectMeta:  metav1.ObjectMeta{Name: "sc-toggle"},
+				Provisioner: "csi.example.com",
+			}
+			Expect(k8sClient.Create(ctx, sc)).To(Succeed())
+
+			createBoundPairWithSC("ns-plain", "sc-toggle-pvc", "pv-sc-toggle", "sc-toggle", corev1.PersistentVolumeReclaimDelete)
+			Eventually(func(g Gomega) {
+				g.Expect(readPV("pv-sc-toggle").Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+			}, timeout, interval).Should(Succeed())
+
+			// Label StorageClass with trash=skip -> PV unmanaged.
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "sc-toggle"}, sc)).To(Succeed())
+			scPatch := client.MergeFrom(sc.DeepCopy())
+			sc.Labels = map[string]string{trash.LabelTrash: trash.ValueSkip}
+			Expect(k8sClient.Patch(ctx, sc, scPatch)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				pv := readPV("pv-sc-toggle")
+				g.Expect(pv.Labels).NotTo(HaveKey(trash.LabelManaged))
+				g.Expect(pv.Spec.PersistentVolumeReclaimPolicy).To(Equal(corev1.PersistentVolumeReclaimDelete))
+			}, timeout, interval).Should(Succeed())
+
+			// Removing trash=skip re-protects PV.
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "sc-toggle"}, sc)).To(Succeed())
+			scPatch = client.MergeFrom(sc.DeepCopy())
+			delete(sc.Labels, trash.LabelTrash)
+			Expect(k8sClient.Patch(ctx, sc, scPatch)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				pv := readPV("pv-sc-toggle")
+				g.Expect(pv.Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+				g.Expect(pv.Spec.PersistentVolumeReclaimPolicy).To(Equal(corev1.PersistentVolumeReclaimRetain))
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("resolves StorageClass retention, caps retention at maxRetention, and attaches searchable labels", func() {
+			sc := &storagev1.StorageClass{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "sc-ret-capped",
+					Annotations: map[string]string{trash.AnnotationRetention: "200h"},
+				},
+				Provisioner: "csi.example.com",
+			}
+			Expect(k8sClient.Create(ctx, sc)).To(Succeed())
+
+			pvc := createBoundPairWithSC("ns-plain", "sc-ret-pvc", "pv-sc-ret", "sc-ret-capped", corev1.PersistentVolumeReclaimDelete)
+			Eventually(func(g Gomega) {
+				g.Expect(readPV("pv-sc-ret").Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+			}, timeout, interval).Should(Succeed())
+
+			forceDeletePVCAndReleasePV("ns-plain", "sc-ret-pvc", "pv-sc-ret")
+
+			tvName := trash.TrashedVolumeName("sc-ret-pvc", pvc.UID)
+			Eventually(func(g Gomega) {
+				pv := readPV("pv-sc-ret")
+				g.Expect(pv.Labels).To(HaveKeyWithValue(trash.LabelTrash, trash.ValueTrue))
+				// 200h StorageClass annotation must be capped to testMaxRetention (72h).
+				exp, ok := trash.ExpireAtFrom(pv.Annotations)
+				g.Expect(ok).To(BeTrue())
+				g.Expect(exp).To(BeTemporally("~", time.Now().Add(testMaxRetention), 5*time.Minute))
+
+				// Searchable labels queryable directly on the API server.
+				tvList := &voltrashv1alpha1.TrashedVolumeList{}
+				g.Expect(k8sClient.List(ctx, tvList,
+					client.InNamespace("ns-plain"),
+					client.MatchingLabels{
+						trash.LabelStorageClass: "sc-ret-capped",
+						trash.LabelClaim:        "sc-ret-pvc",
+						trash.LabelVolume:       "pv-sc-ret",
+					})).To(Succeed())
+				g.Expect(tvList.Items).To(HaveLen(1))
+				g.Expect(tvList.Items[0].Name).To(Equal(tvName))
+
+				// RetentionCapped Warning event emitted on StorageClass.
+				evList := &eventsv1.EventList{}
+				g.Expect(k8sClient.List(ctx, evList)).To(Succeed())
+				found := false
+				for i := range evList.Items {
+					e := &evList.Items[i]
+					if e.Regarding.Kind == "StorageClass" && e.Regarding.Name == "sc-ret-capped" && e.Reason == eventReasonRetentionCapped {
+						found = true
+						break
+					}
+				}
+				g.Expect(found).To(BeTrue())
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("enforces CEL validation on restoreLabels/restoreAnnotations and applies them on restore", func() {
+			pvc := createBoundPair("ns-plain", "meta-restore-pvc", "pv-meta-restore", corev1.PersistentVolumeReclaimDelete)
+			Eventually(func(g Gomega) {
+				g.Expect(readPV("pv-meta-restore").Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+			}, timeout, interval).Should(Succeed())
+
+			forceDeletePVCAndReleasePV("ns-plain", "meta-restore-pvc", "pv-meta-restore")
+
+			tvName := trash.TrashedVolumeName("meta-restore-pvc", pvc.UID)
+			Eventually(func() error {
+				return k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-plain", Name: tvName}, &voltrashv1alpha1.TrashedVolume{})
+			}, timeout, interval).Should(Succeed())
+
+			// CEL rejects reserved key prefixes in restoreLabels and restoreAnnotations.
+			for _, badPrefix := range []string{
+				"voltrash.scclabs.dev/trash",
+				"kubernetes.io/metadata.name",
+				"k8s.io/foo",
+				"pv.kubernetes.io/bind-completed",
+				"volume.kubernetes.io/storage-provisioner",
+				"volume.beta.kubernetes.io/storage-class",
+			} {
+				badLbl := readTV("ns-plain", tvName)
+				badLbl.Spec.RestoreLabels = map[string]string{badPrefix: "val"}
+				Expect(k8sClient.Update(ctx, badLbl)).NotTo(Succeed())
+
+				badAnn := readTV("ns-plain", tvName)
+				badAnn.Spec.RestoreAnnotations = map[string]string{badPrefix: "val"}
+				Expect(k8sClient.Update(ctx, badAnn)).NotTo(Succeed())
+			}
+
+			// CEL rejects >32 entries and oversized values.
+			tooMany := make(map[string]string, 33)
+			for i := range 33 {
+				tooMany[fmt.Sprintf("k-%d", i)] = "v"
+			}
+			badCount := readTV("ns-plain", tvName)
+			badCount.Spec.RestoreLabels = tooMany
+			Expect(k8sClient.Update(ctx, badCount)).NotTo(Succeed())
+
+			badLblVal := readTV("ns-plain", tvName)
+			badLblVal.Spec.RestoreLabels = map[string]string{"team": strings.Repeat("a", 64)}
+			Expect(k8sClient.Update(ctx, badLblVal)).NotTo(Succeed())
+
+			badAnnVal := readTV("ns-plain", tvName)
+			badAnnVal.Spec.RestoreAnnotations = map[string]string{"note": strings.Repeat("b", 1025)}
+			Expect(k8sClient.Update(ctx, badAnnVal)).NotTo(Succeed())
+
+			// Valid restoreLabels (including app.kubernetes.io/name) and restoreAnnotations succeed and apply to PVC.
+			tv := readTV("ns-plain", tvName)
+			patch := client.MergeFrom(tv.DeepCopy())
+			tv.Spec.Restore = true
+			tv.Spec.RestoreLabels = map[string]string{
+				"app.kubernetes.io/name": "mydb",
+				"team":                   "core",
+			}
+			tv.Spec.RestoreAnnotations = map[string]string{
+				"backup.example.com/tier": "gold",
+			}
+			Expect(k8sClient.Patch(ctx, tv, patch)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				restored := &corev1.PersistentVolumeClaim{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-plain", Name: "meta-restore-pvc"}, restored)).To(Succeed())
+				g.Expect(restored.Labels).To(HaveKeyWithValue("app.kubernetes.io/name", "mydb"))
+				g.Expect(restored.Labels).To(HaveKeyWithValue("team", "core"))
+				g.Expect(restored.Annotations).To(HaveKeyWithValue("backup.example.com/tier", "gold"))
+				g.Expect(restored.Annotations).To(HaveKeyWithValue(trash.AnnotationRestoredFrom, tvName))
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("honors Namespace allow-purge=false and per-Namespace quota skip annotations", func() {
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: "ns-policy",
+				Annotations: map[string]string{
+					trash.AnnotationAllowPurge:        "false",
+					trash.AnnotationMaxTrashedVolumes: "1",
+				},
+			}}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+			pvc1 := createBoundPair("ns-policy", "pol-pvc-1", "pv-pol-1", corev1.PersistentVolumeReclaimDelete)
+			createBoundPair("ns-policy", "pol-pvc-2", "pv-pol-2", corev1.PersistentVolumeReclaimDelete)
+			Eventually(func(g Gomega) {
+				g.Expect(readPV("pv-pol-1").Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+				g.Expect(readPV("pv-pol-2").Labels).To(HaveKeyWithValue(trash.LabelManaged, trash.ValueTrue))
+			}, timeout, interval).Should(Succeed())
+
+			// First PVC enters trash normally.
+			forceDeletePVCAndReleasePV("ns-policy", "pol-pvc-1", "pv-pol-1")
+			tv1Name := trash.TrashedVolumeName("pol-pvc-1", pvc1.UID)
+			Eventually(func(g Gomega) {
+				tv := &voltrashv1alpha1.TrashedVolume{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "ns-policy", Name: tv1Name}, tv)).To(Succeed())
+				g.Expect(tv.Status.Phase).To(Equal(voltrashv1alpha1.TrashedVolumePhaseTrashed))
+			}, timeout, interval).Should(Succeed())
+
+			// Setting spec.purge=true is blocked by Namespace allow-purge=false.
+			tv1 := readTV("ns-policy", tv1Name)
+			patch := client.MergeFrom(tv1.DeepCopy())
+			tv1.Spec.Purge = true
+			Expect(k8sClient.Patch(ctx, tv1, patch)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				curTV := readTV("ns-policy", tv1Name)
+				g.Expect(curTV.Status.Phase).To(Equal(voltrashv1alpha1.TrashedVolumePhasePurgeDisabled))
+				g.Expect(readPV("pv-pol-1").Spec.PersistentVolumeReclaimPolicy).To(Equal(corev1.PersistentVolumeReclaimRetain))
+			}, timeout, interval).Should(Succeed())
+
+			// Second PVC exceeds Namespace max-trashed-volumes=1 -> skipped & reclaimed to Delete.
+			forceDeletePVCAndReleasePV("ns-policy", "pol-pvc-2", "pv-pol-2")
+			Eventually(func(g Gomega) {
+				pv2 := readPV("pv-pol-2")
+				g.Expect(pv2.Spec.PersistentVolumeReclaimPolicy).To(Equal(corev1.PersistentVolumeReclaimDelete))
+				g.Expect(pv2.Labels).NotTo(HaveKey(trash.LabelManaged))
+				g.Expect(pv2.Labels).NotTo(HaveKey(trash.LabelTrash))
 			}, timeout, interval).Should(Succeed())
 		})
 	})

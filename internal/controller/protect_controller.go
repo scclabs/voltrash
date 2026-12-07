@@ -20,7 +20,9 @@ import (
 	"context"
 
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
@@ -56,6 +58,10 @@ type ProtectReconciler struct {
 	APIReader               client.Reader
 	Recorder                events.EventRecorder
 	MaxConcurrentReconciles int
+	IncludeStorageClasses   map[string]struct{}
+	ExcludeStorageClasses   map[string]struct{}
+	ExcludeNamespaces       map[string]struct{}
+	NamespaceSelector       labels.Selector
 }
 
 func (r *ProtectReconciler) recordNormal(regarding client.Object, reason, action, note string, args ...any) {
@@ -65,12 +71,50 @@ func (r *ProtectReconciler) recordNormal(regarding client.Object, reason, action
 	r.Recorder.Eventf(regarding, nil, corev1.EventTypeNormal, reason, action, note, args...)
 }
 
+func (r *ProtectReconciler) isStorageClassFiltered(scName string) bool {
+	if _, excluded := r.ExcludeStorageClasses[scName]; excluded {
+		return true
+	}
+	if len(r.IncludeStorageClasses) > 0 {
+		if _, included := r.IncludeStorageClasses[scName]; !included {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *ProtectReconciler) isNamespaceExcluded(nsName string) bool {
+	_, excluded := r.ExcludeNamespaces[nsName]
+	return excluded
+}
+
+func (r *ProtectReconciler) isNamespaceSkipped(ns client.Object) bool {
+	if ns == nil {
+		return false
+	}
+	if r.isNamespaceExcluded(ns.GetName()) || trash.IsSkipped(ns.GetLabels()) {
+		return true
+	}
+	if r.NamespaceSelector != nil && !r.NamespaceSelector.Empty() {
+		return !r.NamespaceSelector.Matches(labels.Set(ns.GetLabels()))
+	}
+	return false
+}
+
+func (r *ProtectReconciler) isPVScopeExcluded(pv *corev1.PersistentVolume) bool {
+	if r.isStorageClassFiltered(pv.Spec.StorageClassName) {
+		return true
+	}
+	return pv.Spec.ClaimRef != nil && r.isNamespaceExcluded(pv.Spec.ClaimRef.Namespace)
+}
+
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
 
 // Reconcile ensures a Bound PersistentVolume is protected (or unmanaged when
-// opted out via trash=skip on its claim or namespace).
+// opted out via scope filters or trash=skip on its claim, namespace, or storage class).
 func (r *ProtectReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	return reconcileWithConflictRetry(ctrl.Result{}, r.reconcile(ctx, req))
 }
@@ -98,7 +142,17 @@ func (r *ProtectReconciler) reconcile(ctx context.Context, req ctrl.Request) err
 		return nil
 	}
 
-	skipped := trash.IsSkipped(ns.Labels)
+	skipped := r.isStorageClassFiltered(pv.Spec.StorageClassName) || r.isNamespaceSkipped(ns)
+	if !skipped && pv.Spec.StorageClassName != "" {
+		sc := newStorageClassMeta()
+		err := r.Get(ctx, types.NamespacedName{Name: pv.Spec.StorageClassName}, sc)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if err == nil {
+			skipped = trash.IsSkipped(sc.Labels)
+		}
+	}
 	if !skipped {
 		pvc := newPVCMeta()
 		err := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, pvc)
@@ -223,6 +277,21 @@ func pvNeedsProtect(pv *corev1.PersistentVolume) bool {
 			pv.Annotations[trash.AnnotationNamespaceUID] == "")
 }
 
+func (r *ProtectReconciler) pvNeedsProtect(pv *corev1.PersistentVolume) bool {
+	if !pv.DeletionTimestamp.IsZero() ||
+		pv.Status.Phase != corev1.VolumeBound ||
+		pv.Spec.ClaimRef == nil ||
+		pv.Spec.ClaimRef.Namespace == "" ||
+		pv.Spec.ClaimRef.Name == "" ||
+		trash.IsTrashed(pv.Labels) {
+		return false
+	}
+	if r.isPVScopeExcluded(pv) {
+		return trash.IsManaged(pv.Labels)
+	}
+	return pvNeedsProtect(pv)
+}
+
 func (r *ProtectReconciler) matchingBoundPVsForClaim(ctx context.Context, ns, name string, uid types.UID) []string {
 	list := &corev1.PersistentVolumeList{}
 	if err := r.List(ctx, list, client.MatchingFields{IndexPVByClaim: ns + "/" + name}); err != nil {
@@ -277,14 +346,17 @@ func (r *ProtectReconciler) pvsInNamespace(ctx context.Context, o client.Object)
 	if err := r.List(ctx, list, client.MatchingFields{IndexPVByClaimNamespace: o.GetName()}); err != nil {
 		return nil
 	}
-	skipped := trash.IsSkipped(o.GetLabels())
+	skipped := r.isNamespaceSkipped(o)
 	out := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		pv := &list.Items[i]
 		if trash.IsTrashed(pv.Labels) {
 			continue
 		}
-		if !skipped && pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+		if skipped && !trash.IsManaged(pv.Labels) {
+			continue
+		}
+		if !skipped && (pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete || r.isStorageClassFiltered(pv.Spec.StorageClassName)) {
 			continue
 		}
 		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: pv.Name}})
@@ -292,16 +364,44 @@ func (r *ProtectReconciler) pvsInNamespace(ctx context.Context, o client.Object)
 	return out
 }
 
+func (r *ProtectReconciler) enqueuePVsInStorageClass(
+	ctx context.Context,
+	scName string,
+	skipped bool,
+	q workqueue.TypedRateLimitingInterface[reconcile.Request],
+) {
+	if scName == "" || r.isStorageClassFiltered(scName) {
+		return
+	}
+	list := &corev1.PersistentVolumeList{}
+	if err := r.List(ctx, list, client.MatchingFields{IndexPVByStorageClass: scName}); err != nil {
+		return
+	}
+	for i := range list.Items {
+		pv := &list.Items[i]
+		if trash.IsTrashed(pv.Labels) {
+			continue
+		}
+		if skipped && !trash.IsManaged(pv.Labels) {
+			continue
+		}
+		if !skipped && pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+			continue
+		}
+		q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Name: pv.Name}})
+	}
+}
+
 // SetupWithManager registers ProtectReconciler and its PV field indexes with the Manager.
 func (r *ProtectReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if err := SetupFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
+	if err := setupProtectFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
 		return err
 	}
 
 	pvPredicate := predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			pv, ok := e.Object.(*corev1.PersistentVolume)
-			return ok && pvNeedsProtect(pv)
+			return ok && r.pvNeedsProtect(pv)
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldPV, ok1 := e.ObjectOld.(*corev1.PersistentVolume)
@@ -315,12 +415,12 @@ func (r *ProtectReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				trash.IsTrashed(newPV.Labels) {
 				return false
 			}
-			return pvNeedsProtect(newPV) || trash.IsTrashed(oldPV.Labels)
+			return r.pvNeedsProtect(newPV) || trash.IsTrashed(oldPV.Labels)
 		},
 		DeleteFunc: func(event.DeleteEvent) bool { return false },
 		GenericFunc: func(e event.GenericEvent) bool {
 			pv, ok := e.Object.(*corev1.PersistentVolume)
-			return ok && pvNeedsProtect(pv)
+			return ok && r.pvNeedsProtect(pv)
 		},
 	}
 
@@ -331,20 +431,53 @@ func (r *ProtectReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	nsSkipPredicate := predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
+			return r.isNamespaceSkipped(e.Object)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld.GetResourceVersion() != e.ObjectNew.GetResourceVersion() &&
+				r.isNamespaceSkipped(e.ObjectOld) != r.isNamespaceSkipped(e.ObjectNew)
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+
+	scSkipPredicate := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
 			return trash.IsSkipped(e.Object.GetLabels())
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			return e.ObjectOld.GetResourceVersion() != e.ObjectNew.GetResourceVersion() &&
 				trash.IsSkipped(e.ObjectOld.GetLabels()) != trash.IsSkipped(e.ObjectNew.GetLabels())
 		},
-		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return trash.IsSkipped(e.Object.GetLabels())
+		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+
+	scHandler := handler.Funcs{
+		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if e.Object != nil {
+				r.enqueuePVsInStorageClass(ctx, e.Object.GetName(), trash.IsSkipped(e.Object.GetLabels()), q)
+			}
+		},
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if e.ObjectNew != nil {
+				r.enqueuePVsInStorageClass(ctx, e.ObjectNew.GetName(), trash.IsSkipped(e.ObjectNew.GetLabels()), q)
+			}
+		},
+		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if e.Object != nil {
+				r.enqueuePVsInStorageClass(ctx, e.Object.GetName(), false, q)
+			}
+		},
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.PersistentVolume{}, builder.WithPredicates(pvPredicate)).
 		Watches(&corev1.PersistentVolumeClaim{}, skipPVCHandler, builder.OnlyMetadata).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.pvsInNamespace), builder.OnlyMetadata, builder.WithPredicates(nsSkipPredicate)).
+		Watches(&storagev1.StorageClass{}, scHandler, builder.OnlyMetadata, builder.WithPredicates(scSkipPredicate)).
 		WithOptions(ctrlconfig.Options{MaxConcurrentReconciles: maxConcurrent(r.MaxConcurrentReconciles)}).
 		Named("voltrash-protect").
 		Complete(r)

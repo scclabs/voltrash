@@ -96,6 +96,20 @@ func (in *TrashedVolumeSpec) DeepCopyInto(out *TrashedVolumeSpec) {
 	}
 	in.TrashedAt.DeepCopyInto(&out.TrashedAt)
 	in.ExpireAt.DeepCopyInto(&out.ExpireAt)
+	if in.RestoreLabels != nil {
+		in, out := &in.RestoreLabels, &out.RestoreLabels
+		*out = make(map[string]string, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
+		}
+	}
+	if in.RestoreAnnotations != nil {
+		in, out := &in.RestoreAnnotations, &out.RestoreAnnotations
+		*out = make(map[string]string, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
+		}
+	}
 	if in.ExtendUntil != nil {
 		in, out := &in.ExtendUntil, &out.ExtendUntil
 		*out = (*in).DeepCopy()
