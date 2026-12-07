@@ -30,10 +30,8 @@ rules:
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
-  - ""
   - events.k8s.io
   resources:
   - events

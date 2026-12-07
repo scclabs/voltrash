@@ -67,6 +67,7 @@ spec:
                 description: AccessModes lists the access modes of the backing PersistentVolume.
                 items:
                   type: string
+                maxItems: 16
                 minItems: 1
                 type: array
               capacity:
@@ -101,6 +102,7 @@ spec:
               storageClassName:
                 description: StorageClassName is the storage class of the backing
                   PersistentVolume.
+                maxLength: 253
                 type: string
               trashedAt:
                 description: TrashedAt is when the volume entered the trash.
@@ -108,6 +110,9 @@ spec:
                 type: string
               volumeMode:
                 description: VolumeMode is the volume mode of the backing PersistentVolume.
+                enum:
+                - Filesystem
+                - Block
                 type: string
               volumeName:
                 description: VolumeName is the backing PersistentVolume name.

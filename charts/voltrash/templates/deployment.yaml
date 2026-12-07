@@ -11,9 +11,11 @@ spec:
   selector:
     matchLabels:
       {{- include "voltrash.selectorLabels" . | nindent 6 }}
+  {{- if not .Values.leaderElection }}
   # Only one manager may run without leader election, so replace it in place.
   strategy:
     type: Recreate
+  {{- end }}
   template:
     metadata:
       labels:

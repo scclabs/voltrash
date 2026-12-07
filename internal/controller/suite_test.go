@@ -106,10 +106,12 @@ var _ = BeforeSuite(func() {
 
 	Expect((&ProtectReconciler{
 		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
 		MaxConcurrentReconciles: 4,
 	}).SetupWithManager(mgr)).To(Succeed())
 	Expect((&TrashReconciler{
 		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
 		DefaultRetention:        testDefaultRetention,
 		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
 		MaxConcurrentReconciles: 4,

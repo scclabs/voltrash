@@ -22,15 +22,14 @@ package main
 import (
 	"crypto/tls"
 	"flag"
+	"math"
 	"os"
 
-	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
-	// to ensure that the manager can make use of them.
-	_ "k8s.io/client-go/plugin/pkg/client/auth"
-
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -48,7 +47,9 @@ var (
 )
 
 func init() {
-	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(corev1.AddToScheme(scheme))
+	utilruntime.Must(eventsv1.AddToScheme(scheme))
+	utilruntime.Must(coordinationv1.AddToScheme(scheme))
 	utilruntime.Must(voltrashv1alpha1.AddToScheme(scheme))
 }
 
@@ -82,7 +83,7 @@ func main() {
 	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 8,
 		"Maximum number of concurrent reconciles per controller.")
 	opts := zap.Options{
-		Development: true,
+		Development: false,
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -92,6 +93,18 @@ func main() {
 	defaultRetention, err := trash.ParseDuration(defaultRetentionRaw)
 	if err != nil {
 		setupLog.Error(err, "Invalid --default-retention value", "value", defaultRetentionRaw)
+		os.Exit(1)
+	}
+	if math.IsNaN(kubeAPIQPS) || math.IsInf(kubeAPIQPS, 0) || kubeAPIQPS <= 0 {
+		setupLog.Error(nil, "Invalid --kube-api-qps value; must be positive and finite", "value", kubeAPIQPS)
+		os.Exit(1)
+	}
+	if kubeAPIBurst <= 0 {
+		setupLog.Error(nil, "Invalid --kube-api-burst value; must be positive", "value", kubeAPIBurst)
+		os.Exit(1)
+	}
+	if maxConcurrentReconciles < 1 {
+		setupLog.Error(nil, "Invalid --max-concurrent-reconciles value; must be at least 1", "value", maxConcurrentReconciles)
 		os.Exit(1)
 	}
 
@@ -119,12 +132,8 @@ func main() {
 	}
 
 	restCfg := ctrl.GetConfigOrDie()
-	if kubeAPIQPS > 0 {
-		restCfg.QPS = float32(kubeAPIQPS)
-	}
-	if kubeAPIBurst > 0 {
-		restCfg.Burst = kubeAPIBurst
-	}
+	restCfg.QPS = float32(kubeAPIQPS)
+	restCfg.Burst = kubeAPIBurst
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
@@ -141,6 +150,7 @@ func main() {
 
 	if err := (&controller.ProtectReconciler{
 		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
 		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "voltrash-protect")
@@ -148,6 +158,7 @@ func main() {
 	}
 	if err := (&controller.TrashReconciler{
 		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
 		DefaultRetention:        defaultRetention,
 		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
 		MaxConcurrentReconciles: maxConcurrentReconciles,

@@ -18,11 +18,11 @@ package controller
 
 import (
 	"context"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,221 +37,287 @@ import (
 )
 
 // ProtectReconciler proactively switches dynamically provisioned PersistentVolumes
-// from Delete to Retain while their PersistentVolumeClaim is Bound, so deleting
-// the claim moves the backing volume into the trash instead of hard-deleting it.
+// from Delete to Retain while Bound, so deleting the claim moves the backing
+// volume into the trash instead of hard-deleting it.
 type ProtectReconciler struct {
 	client.Client
+	// APIReader bypasses the informer cache for rare live PVC existence checks
+	// when a trash=skip PVC disappears from the label-filtered cache. Falls
+	// back to Client when nil (e.g. unit tests).
+	APIReader               client.Reader
 	MaxConcurrentReconciles int
 }
 
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 
-// Reconcile ensures a Bound PVC's backing PersistentVolume is protected (or
-// unmanaged when opted out via trash=skip).
+// Reconcile ensures a Bound PersistentVolume is protected (or unmanaged when
+// opted out via trash=skip on its claim or namespace).
 func (r *ProtectReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	res, err := r.reconcile(ctx, req)
-	if apierrors.IsConflict(err) {
-		// A stale cached object; the newer version triggers another pass.
-		return ctrl.Result{RequeueAfter: time.Second}, nil
-	}
-	return res, err
+	return reconcileWithConflictRetry(ctrl.Result{}, r.reconcile(ctx, req))
 }
 
-func (r *ProtectReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	pvc := &corev1.PersistentVolumeClaim{}
-	if err := r.Get(ctx, req.NamespacedName, pvc); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
-	}
-	if !pvc.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
-	}
-
-	if pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
-		return ctrl.Result{}, nil
-	}
-
-	ns := &corev1.Namespace{}
-	if err := r.Get(ctx, types.NamespacedName{Name: pvc.Namespace}, ns); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
-	}
-
+func (r *ProtectReconciler) reconcile(ctx context.Context, req ctrl.Request) error {
 	pv := &corev1.PersistentVolume{}
-	if err := r.Get(ctx, types.NamespacedName{Name: pvc.Spec.VolumeName}, pv); err != nil {
-		if apierrors.IsNotFound(err) {
-			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
-		}
-		return ctrl.Result{}, err
+	if err := r.Get(ctx, req.NamespacedName, pv); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !pv.DeletionTimestamp.IsZero() ||
+		pv.Status.Phase != corev1.VolumeBound ||
+		pv.Spec.ClaimRef == nil ||
+		pv.Spec.ClaimRef.Namespace == "" ||
+		pv.Spec.ClaimRef.Name == "" ||
+		trash.IsTrashed(pv.Labels) {
+		return nil
 	}
 
-	// Verify the PV is actually bound to this exact PVC before modifying it,
-	// preventing cross-claim or stale-reference manipulation.
-	if !pvBoundToClaim(pv, pvc) {
-		if pv.Status.Phase != corev1.VolumeBound &&
-			(pv.Spec.ClaimRef == nil || (pv.Spec.ClaimRef.Namespace == pvc.Namespace && pv.Spec.ClaimRef.Name == pvc.Name && pv.Spec.ClaimRef.UID == pvc.UID)) {
-			return ctrl.Result{RequeueAfter: 500 * time.Millisecond}, nil
-		}
-		return ctrl.Result{}, nil
+	ref := pv.Spec.ClaimRef
+	ns := newNamespaceMeta()
+	if err := r.Get(ctx, types.NamespacedName{Name: ref.Namespace}, ns); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !ns.DeletionTimestamp.IsZero() || ns.UID == "" {
+		return nil
 	}
 
-	if trash.IsSkipped(pvc.Labels) || trash.IsSkipped(ns.Labels) {
-		if err := r.unmanagePV(ctx, pv, pvc); err != nil {
-			return ctrl.Result{}, err
+	skipped := trash.IsSkipped(ns.Labels)
+	if !skipped {
+		pvc := newPVCMeta()
+		err := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, pvc)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
 		}
-	} else if pv.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimDelete || trash.IsManaged(pv.Labels) {
-		if err := r.managePV(ctx, pv, pvc, ns); err != nil {
-			return ctrl.Result{}, err
+		if err == nil && pvc.UID == ref.UID {
+			if !pvc.DeletionTimestamp.IsZero() {
+				// Leave terminating claims unchanged so an opted-out claim stays
+				// unmanaged while waiting on pvc-protection and an already
+				// protected claim is not unexpectedly unmanaged mid-deletion.
+				return nil
+			}
+			skipped = trash.IsSkipped(pvc.Labels)
 		}
 	}
 
-	return ctrl.Result{}, nil
-}
-
-func pvBoundToClaim(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) bool {
-	return pv.Status.Phase == corev1.VolumeBound &&
-		pv.Spec.ClaimRef != nil &&
-		pv.Spec.ClaimRef.Namespace == pvc.Namespace &&
-		pv.Spec.ClaimRef.Name == pvc.Name &&
-		pv.Spec.ClaimRef.UID == pvc.UID
+	if skipped {
+		return r.unmanagePV(ctx, pv)
+	}
+	if pv.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimDelete || trash.IsManaged(pv.Labels) {
+		return r.managePV(ctx, pv, ns.UID)
+	}
+	return nil
 }
 
 // managePV switches a Delete PV to Retain and records the namespace UID of its
 // claim. It is idempotent and only patches when something changed.
-func (r *ProtectReconciler) managePV(ctx context.Context, pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim, ns *corev1.Namespace) error {
+func (r *ProtectReconciler) managePV(ctx context.Context, pv *corev1.PersistentVolume, nsUID types.UID) error {
 	if trash.IsTrashed(pv.Labels) {
 		return nil
 	}
 	wasManaged := trash.IsManaged(pv.Labels)
 	needsPolicy := pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain
 	needsOrigPolicy := !wasManaged || pv.Annotations[trash.AnnotationOriginalReclaimPolicy] == ""
-	needsNSUID := pv.Annotations[trash.AnnotationNamespaceUID] != string(ns.UID)
+	needsNSUID := pv.Annotations[trash.AnnotationNamespaceUID] != string(nsUID)
 	if wasManaged && !needsPolicy && !needsOrigPolicy && !needsNSUID {
 		return nil
 	}
 
-	orig := pv.DeepCopy()
-	if pv.Labels == nil {
-		pv.Labels = map[string]string{}
-	}
-	if pv.Annotations == nil {
-		pv.Annotations = map[string]string{}
-	}
+	patch := pvMergePatch{}
 	if !wasManaged || needsPolicy {
-		pv.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
-		pv.Labels[trash.LabelManaged] = trash.ValueTrue
+		patch.Spec = &pvMergeSpec{
+			PersistentVolumeReclaimPolicy: new(corev1.PersistentVolumeReclaimRetain),
+		}
+		patch.Metadata.Labels = map[string]*string{
+			trash.LabelManaged: new(trash.ValueTrue),
+		}
 	}
+	ann := make(map[string]*string, 2)
 	if needsOrigPolicy {
-		pv.Annotations[trash.AnnotationOriginalReclaimPolicy] = string(corev1.PersistentVolumeReclaimDelete)
+		ann[trash.AnnotationOriginalReclaimPolicy] = new(string(corev1.PersistentVolumeReclaimDelete))
 	}
-	pv.Annotations[trash.AnnotationNamespaceUID] = string(ns.UID)
-	if err := patchPV(ctx, r.Client, orig, pv); err != nil {
+	if needsNSUID {
+		ann[trash.AnnotationNamespaceUID] = new(string(nsUID))
+	}
+	if len(ann) > 0 {
+		patch.Metadata.Annotations = ann
+	}
+
+	if _, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, patch); err != nil {
 		return err
 	}
 	if !wasManaged {
-		logf.FromContext(ctx).Info("Protected PersistentVolume", "name", pv.Name, "claim", pvc.Name, "namespace", pvc.Namespace)
+		logf.FromContext(ctx).Info("Protected PersistentVolume",
+			"name", pv.Name, "claim", pv.Spec.ClaimRef.Name, "namespace", pv.Spec.ClaimRef.Namespace)
 	}
 	return nil
 }
 
-func (r *ProtectReconciler) unmanagePV(ctx context.Context, pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) error {
+func (r *ProtectReconciler) unmanagePV(ctx context.Context, pv *corev1.PersistentVolume) error {
 	if !trash.IsManaged(pv.Labels) || trash.IsTrashed(pv.Labels) {
 		return nil
 	}
-	log := logf.FromContext(ctx)
-	orig := pv.DeepCopy()
-	pv.Spec.PersistentVolumeReclaimPolicy = trash.OriginalReclaimPolicy(pv.Annotations)
-	delete(pv.Labels, trash.LabelManaged)
-	delete(pv.Annotations, trash.AnnotationOriginalReclaimPolicy)
-	delete(pv.Annotations, trash.AnnotationNamespaceUID)
-	if err := patchPV(ctx, r.Client, orig, pv); err != nil {
+	patch := pvMergePatch{
+		Metadata: pvMergeMetadata{
+			Labels: map[string]*string{
+				trash.LabelManaged: nil,
+			},
+			Annotations: map[string]*string{
+				trash.AnnotationOriginalReclaimPolicy: nil,
+				trash.AnnotationNamespaceUID:          nil,
+			},
+		},
+		Spec: &pvMergeSpec{
+			PersistentVolumeReclaimPolicy: new(trash.OriginalReclaimPolicy(pv.Annotations)),
+		},
+	}
+	if _, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, patch); err != nil {
 		return err
 	}
-	log.Info("Removed trash protection from PersistentVolume", "name", pv.Name, "claim", pvc.Name, "namespace", pvc.Namespace)
+	logf.FromContext(ctx).Info("Removed trash protection from PersistentVolume",
+		"name", pv.Name, "claim", pv.Spec.ClaimRef.Name, "namespace", pv.Spec.ClaimRef.Namespace)
 	return nil
 }
 
-func patchPV(ctx context.Context, c client.Client, orig, pv *corev1.PersistentVolume) error {
-	return c.Patch(ctx, pv, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}))
+func pvNeedsProtect(pv *corev1.PersistentVolume) bool {
+	if !pv.DeletionTimestamp.IsZero() ||
+		pv.Status.Phase != corev1.VolumeBound ||
+		pv.Spec.ClaimRef == nil ||
+		pv.Spec.ClaimRef.Namespace == "" ||
+		pv.Spec.ClaimRef.Name == "" ||
+		trash.IsTrashed(pv.Labels) {
+		return false
+	}
+	if pv.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimDelete {
+		return true
+	}
+	return trash.IsManaged(pv.Labels) &&
+		(pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain ||
+			pv.Annotations[trash.AnnotationOriginalReclaimPolicy] == "" ||
+			pv.Annotations[trash.AnnotationNamespaceUID] == "")
 }
 
-func (r *ProtectReconciler) claimsInNamespace(ctx context.Context, o client.Object) []reconcile.Request {
-	list := &corev1.PersistentVolumeClaimList{}
-	if err := r.List(ctx, list, client.InNamespace(o.GetName())); err != nil {
+func (r *ProtectReconciler) matchingBoundPVsForClaim(ctx context.Context, ns, name string, uid types.UID) []string {
+	list := &corev1.PersistentVolumeList{}
+	if err := r.List(ctx, list, client.MatchingFields{IndexPVByClaim: ns + "/" + name}); err != nil {
 		return nil
 	}
-	out := make([]reconcile.Request, 0, len(list.Items))
+	var out []string
 	for i := range list.Items {
-		pvc := &list.Items[i]
-		if !isPVCRelevant(pvc) {
-			continue
+		pv := &list.Items[i]
+		if pv.Spec.ClaimRef != nil && pv.Spec.ClaimRef.UID == uid && !trash.IsTrashed(pv.Labels) {
+			out = append(out, pv.Name)
 		}
-		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{
-			Namespace: pvc.Namespace,
-			Name:      pvc.Name,
-		}})
 	}
 	return out
 }
 
-func isPVCRelevant(pvc *corev1.PersistentVolumeClaim) bool {
-	if !pvc.DeletionTimestamp.IsZero() {
-		return false
+func (r *ProtectReconciler) onSkipPVCCreate(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	if e.Object == nil || !trash.IsSkipped(e.Object.GetLabels()) {
+		return
 	}
-	return pvc.Status.Phase == corev1.ClaimBound && pvc.Spec.VolumeName != ""
-}
-
-func pvcChangedRelevant(oldPVC, newPVC *corev1.PersistentVolumeClaim) bool {
-	return oldPVC.Status.Phase != newPVC.Status.Phase ||
-		oldPVC.Spec.VolumeName != newPVC.Spec.VolumeName ||
-		trash.IsSkipped(oldPVC.Labels) != trash.IsSkipped(newPVC.Labels)
-}
-
-func maxConcurrent(n int) int {
-	if n > 0 {
-		return n
+	for _, pvName := range r.matchingBoundPVsForClaim(ctx, e.Object.GetNamespace(), e.Object.GetName(), e.Object.GetUID()) {
+		q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Name: pvName}})
 	}
-	return 1
 }
 
-// SetupWithManager registers ProtectReconciler with the Manager.
+// onSkipPVCDelete fires when a PVC leaves the trash=skip label-filtered cache,
+// either because the user removed the skip label or because the PVC was deleted.
+// A single live metadata lookup distinguishes the two so a deleted skip-PVC is
+// never accidentally re-protected before its PV transitions to Released.
+func (r *ProtectReconciler) onSkipPVCDelete(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	if e.Object == nil {
+		return
+	}
+	pvNames := r.matchingBoundPVsForClaim(ctx, e.Object.GetNamespace(), e.Object.GetName(), e.Object.GetUID())
+	if len(pvNames) == 0 {
+		return
+	}
+	live := newPVCMeta()
+	err := apiReaderOrClient(r.APIReader, r.Client).Get(ctx, types.NamespacedName{
+		Namespace: e.Object.GetNamespace(),
+		Name:      e.Object.GetName(),
+	}, live)
+	if err != nil || live.UID != e.Object.GetUID() || !live.DeletionTimestamp.IsZero() || trash.IsSkipped(live.Labels) {
+		return
+	}
+	for _, pvName := range pvNames {
+		q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Name: pvName}})
+	}
+}
+
+func (r *ProtectReconciler) pvsInNamespace(ctx context.Context, o client.Object) []reconcile.Request {
+	list := &corev1.PersistentVolumeList{}
+	if err := r.List(ctx, list, client.MatchingFields{IndexPVByClaimNamespace: o.GetName()}); err != nil {
+		return nil
+	}
+	skipped := trash.IsSkipped(o.GetLabels())
+	out := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		pv := &list.Items[i]
+		if trash.IsTrashed(pv.Labels) {
+			continue
+		}
+		if !skipped && pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+			continue
+		}
+		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: pv.Name}})
+	}
+	return out
+}
+
+// SetupWithManager registers ProtectReconciler and its PV field indexes with the Manager.
 func (r *ProtectReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	pvcPredicate := predicate.Funcs{
+	if err := SetupFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		return err
+	}
+
+	pvPredicate := predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
-			pvc, ok := e.Object.(*corev1.PersistentVolumeClaim)
-			return ok && isPVCRelevant(pvc)
+			pv, ok := e.Object.(*corev1.PersistentVolume)
+			return ok && pvNeedsProtect(pv)
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldPVC, ok1 := e.ObjectOld.(*corev1.PersistentVolumeClaim)
-			newPVC, ok2 := e.ObjectNew.(*corev1.PersistentVolumeClaim)
-			if !ok1 || !ok2 || !newPVC.DeletionTimestamp.IsZero() {
+			oldPV, ok1 := e.ObjectOld.(*corev1.PersistentVolume)
+			newPV, ok2 := e.ObjectNew.(*corev1.PersistentVolume)
+			if !ok1 || !ok2 || oldPV.ResourceVersion == newPV.ResourceVersion {
 				return false
 			}
-			if oldPVC.ResourceVersion == newPVC.ResourceVersion {
+			if !newPV.DeletionTimestamp.IsZero() ||
+				newPV.Status.Phase != corev1.VolumeBound ||
+				newPV.Spec.ClaimRef == nil ||
+				trash.IsTrashed(newPV.Labels) {
 				return false
 			}
-			return pvcChangedRelevant(oldPVC, newPVC)
+			return pvNeedsProtect(newPV) || trash.IsTrashed(oldPV.Labels)
 		},
 		DeleteFunc: func(event.DeleteEvent) bool { return false },
 		GenericFunc: func(e event.GenericEvent) bool {
-			pvc, ok := e.Object.(*corev1.PersistentVolumeClaim)
-			return ok && isPVCRelevant(pvc)
+			pv, ok := e.Object.(*corev1.PersistentVolume)
+			return ok && pvNeedsProtect(pv)
 		},
 	}
 
-	nsSkipChanged := predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return false },
-		DeleteFunc:  func(event.DeleteEvent) bool { return false },
-		GenericFunc: func(event.GenericEvent) bool { return false },
+	skipPVCHandler := handler.Funcs{
+		CreateFunc: r.onSkipPVCCreate,
+		DeleteFunc: r.onSkipPVCDelete,
+	}
+
+	nsSkipPredicate := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return trash.IsSkipped(e.Object.GetLabels())
+		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			return e.ObjectOld.GetResourceVersion() != e.ObjectNew.GetResourceVersion() &&
 				trash.IsSkipped(e.ObjectOld.GetLabels()) != trash.IsSkipped(e.ObjectNew.GetLabels())
 		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(pvcPredicate)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.claimsInNamespace), builder.WithPredicates(nsSkipChanged)).
+		For(&corev1.PersistentVolume{}, builder.WithPredicates(pvPredicate)).
+		Watches(&corev1.PersistentVolumeClaim{}, skipPVCHandler, builder.OnlyMetadata).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.pvsInNamespace), builder.OnlyMetadata, builder.WithPredicates(nsSkipPredicate)).
 		WithOptions(ctrlconfig.Options{MaxConcurrentReconciles: maxConcurrent(r.MaxConcurrentReconciles)}).
 		Named("voltrash-protect").
 		Complete(r)
