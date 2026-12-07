@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -28,8 +29,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -40,21 +39,10 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
-	"github.com/scclabs/voltrash/internal/config"
+	"github.com/scclabs/voltrash/internal/trash"
 )
 
-// platformNamespace holds the platform ConfigMap that workspace renders.
-const platformNamespace = "workspace-system"
-
-// testPlatformConfig is the workspace platform config; the operator reads only its
-// trashRetention, and the other keys are present to show they are ignored.
-const testPlatformConfig = `
-namespacePrefix: ws-
-storageTypes:
-  shared: {storageClass: shared}
-defaultStorageType: shared
-trashRetention: 24h
-`
+const testDefaultRetention = 24 * time.Hour
 
 var (
 	ctx       context.Context
@@ -83,7 +71,6 @@ var _ = BeforeSuite(func() {
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
 		CRDDirectoryPaths: []string{
-			filepath.Join("testdata", "crds"),
 			filepath.Join("..", "..", "config", "crd", "bases"),
 		},
 		ErrorIfCRDPathMissing: true,
@@ -102,25 +89,13 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
 
-	// The platform ConfigMap and two project namespaces: one of a workspace that
-	// sets a 1h retention, and one with no workspace (falls back to 24h platform).
-	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: platformNamespace}})).To(Succeed())
-	Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: config.DefaultConfigMapName, Namespace: platformNamespace},
-		Data:       map[string]string{"config.yaml": testPlatformConfig},
-	})).To(Succeed())
-	ws := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "workspace.scclabs.dev/v1alpha1",
-		"kind":       "Workspace",
-		"metadata":   map[string]any{"name": "demo"},
-		"spec":       map[string]any{"trashRetention": "1h"},
-	}}
-	ws.SetGroupVersionKind(schema.GroupVersionKind{Group: "workspace.scclabs.dev", Version: "v1alpha1", Kind: "Workspace"})
-	Expect(k8sClient.Create(ctx, ws)).To(Succeed())
+	// Two test namespaces: one overriding retention to 1h via annotation, and
+	// one without annotation (falls back to testDefaultRetention = 24h).
 	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-		Name: "ws-demo", Labels: map[string]string{"workspace.scclabs.dev/name": "demo"},
+		Name:        "ns-custom",
+		Annotations: map[string]string{trash.AnnotationRetention: "1h"},
 	}})).To(Succeed())
-	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-plain"}})).To(Succeed())
+	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-plain"}})).To(Succeed())
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme.Scheme,
@@ -135,7 +110,7 @@ var _ = BeforeSuite(func() {
 	}).SetupWithManager(mgr)).To(Succeed())
 	Expect((&TrashReconciler{
 		Client:                  mgr.GetClient(),
-		Config:                  &config.Loader{Reader: mgr.GetAPIReader(), Namespace: platformNamespace, Name: config.DefaultConfigMapName},
+		DefaultRetention:        testDefaultRetention,
 		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
 		MaxConcurrentReconciles: 4,
 	}).SetupWithManager(mgr)).To(Succeed())

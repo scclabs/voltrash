@@ -37,7 +37,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
-	"github.com/scclabs/voltrash/internal/config"
 	"github.com/scclabs/voltrash/internal/trash"
 )
 
@@ -111,7 +110,7 @@ func makeRealisticPV(i int) *corev1.PersistentVolume {
 			ClaimRef: &corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "PersistentVolumeClaim",
-				Namespace:  "ws-bench",
+				Namespace:  "ns-bench",
 				Name:       fmt.Sprintf("pvc-%05d", i),
 				UID:        types.UID(fmt.Sprintf("pvc-uid-%05d", i)),
 			},
@@ -130,7 +129,7 @@ func makeRealisticPVC(i int) *corev1.PersistentVolumeClaim {
 	return &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      fmt.Sprintf("pvc-%05d", i),
-			Namespace: "ws-bench",
+			Namespace: "ns-bench",
 			UID:       types.UID(fmt.Sprintf("pvc-uid-%05d", i)),
 			Annotations: map[string]string{
 				"volume.kubernetes.io/storage-provisioner":         "csi.example.com",
@@ -178,7 +177,7 @@ func makeTrashedVolume(i int, restoring bool) *voltrashv1alpha1.TrashedVolume {
 	return &voltrashv1alpha1.TrashedVolume{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      fmt.Sprintf("pvc-%05d-%08x", i, i),
-			Namespace: "ws-bench",
+			Namespace: "ns-bench",
 			UID:       types.UID(fmt.Sprintf("tv-uid-%05d", i)),
 		},
 		Spec: voltrashv1alpha1.TrashedVolumeSpec{
@@ -212,7 +211,7 @@ func BenchmarkTrashConflictingClaimDelete(b *testing.B) {
 			deletedPVC := &corev1.PersistentVolumeClaim{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      fmt.Sprintf("pvc-%05d", n-1),
-					Namespace: "ws-bench",
+					Namespace: "ns-bench",
 				},
 			}
 			ctx := context.Background()
@@ -255,59 +254,23 @@ func BenchmarkTrashDeleteStaleRestoredClaims(b *testing.B) {
 	}
 }
 
-func BenchmarkConfigLoaderGet(b *testing.B) {
-	s := benchScheme(b)
-	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      config.DefaultConfigMapName,
-			Namespace: "workspace-system",
-		},
-		Data: map[string]string{
-			"config.yaml": "namespacePrefix: ws-\nstorageTypes:\n  shared: {storageClass: shared}\ntrainingRetention: 48h\ntrashRetention: 24h\n",
-		},
-	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(cm).Build()
-	loader := &config.Loader{
-		Reader:    c,
-		Namespace: "workspace-system",
-		Name:      config.DefaultConfigMapName,
-	}
-	ctx := context.Background()
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		cfg, err := loader.Get(ctx)
-		if err != nil || cfg.TrashRetention.Duration != 24*time.Hour {
-			b.Fatalf("unexpected config result: %v, %v", cfg, err)
-		}
-	}
-}
-
 func BenchmarkTrashIntakeReleasedPVBatch(b *testing.B) {
 	s := benchScheme(b)
 	for _, n := range []int{100, 10000} {
 		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
 			ns := &corev1.Namespace{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: "ws-bench",
-					UID:  "ns-uid-1",
-				},
-			}
-			cm := &corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      config.DefaultConfigMapName,
-					Namespace: "workspace-system",
-				},
-				Data: map[string]string{
-					"config.yaml": "namespacePrefix: ws-\nstorageTypes:\n  shared: {storageClass: shared}\ntrashRetention: 24h\n",
+					Name:        "ns-bench",
+					UID:         "ns-uid-1",
+					Annotations: map[string]string{trash.AnnotationRetention: "24h"},
 				},
 			}
 			ctx := context.Background()
 			b.ReportAllocs()
 			for range b.N {
 				b.StopTimer()
-				objs := make([]client.Object, 0, n+2)
-				objs = append(objs, ns.DeepCopy(), cm.DeepCopy())
+				objs := make([]client.Object, 0, n+1)
+				objs = append(objs, ns.DeepCopy())
 				reqs := make([]ctrl.Request, n)
 				for i := range n {
 					pv := makeRealisticPV(i)
@@ -322,9 +285,9 @@ func BenchmarkTrashIntakeReleasedPVBatch(b *testing.B) {
 					WithObjects(objs...).
 					Build()
 				r := &TrashReconciler{
-					Client: c,
-					Config: &config.Loader{Reader: c, Namespace: "workspace-system", Name: config.DefaultConfigMapName},
-					Now:    func() time.Time { return time.Unix(1700000000, 0).UTC() },
+					Client:           c,
+					DefaultRetention: 24 * time.Hour,
+					Now:              func() time.Time { return time.Unix(1700000000, 0).UTC() },
 				}
 				b.StartTimer()
 				for i := range n {
@@ -389,7 +352,7 @@ func BenchmarkInformerIndexLookup(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				items, err := idx.ByIndex(toolscache.NamespaceIndex, "ws-bench")
+				items, err := idx.ByIndex(toolscache.NamespaceIndex, "ns-bench")
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -425,7 +388,7 @@ func BenchmarkInformerIndexLookup(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			key := fmt.Sprintf("ws-bench/pvc-%05d", n-1)
+			key := fmt.Sprintf("ns-bench/pvc-%05d", n-1)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {

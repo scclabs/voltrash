@@ -6,10 +6,10 @@
 helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
   --version 0.5.1 \
   --namespace voltrash-system --create-namespace \
-  --set platform.namespace=workspace-system
+  --set defaultRetention=168h
 ```
 
-若通过 `kubeport` Umbrella Chart（`charts/kubeport`）统一部署于同一命名空间，保持 `platform.namespace` 为空即可自动使用 `.Release.Namespace`。
+`voltrash` 无任何外部 CRD 或 ConfigMap 依赖，开箱即用。若需为特定命名空间定制保留期，直接在该命名空间设置 `voltrash.scclabs.dev/retention` 注解（例如 `72h`、`7d`）。
 
 ### Chart 参数
 
@@ -18,8 +18,8 @@ helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
 | `image.repository` / `tag` / `pullPolicy` | `ghcr.io/scclabs/voltrash` / Chart `appVersion` / `IfNotPresent` | 控制器镜像配置 |
 | `replicas` | `1` | 控制器副本数 |
 | `leaderElection` | `false` | 多副本部署时启用 Leader 选举（ID `voltrash.scclabs.dev`） |
-| `platform.namespace` | `""`（默认跟随 `.Release.Namespace`） | 平台 ConfigMap `workspace-platform` 所在命名空间 |
-| `platform.configMap` | `workspace-platform` | 平台 ConfigMap 名称 |
+| `defaultRetention` | `168h` | 全局默认回收站保留时长（支持如 `168h`、`7d`、`1d12h`） |
+| `rbac.aggregateToDefaultRoles` | `true` | 是否安装自动聚合到内置 `view`/`edit`/`admin` 的租户 ClusterRole |
 | `extraArgs` | `[]` | 追加传给 manager 的命令行参数 |
 | `resources` | requests `10m`/`64Mi`，limits `256Mi` | 控制器资源配置 |
 | `imagePullSecrets` / `nodeSelector` / `tolerations` / `affinity` | 空 | Pod 调度与拉取凭证配置 |
@@ -31,8 +31,7 @@ helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
 | --- | --- | --- |
 | `--metrics-bind-address` | `0` | `:8443` HTTPS / `:8080` HTTP / `0` 关闭 |
 | `--health-probe-bind-address` | `:8081` | `/healthz` 与 `/readyz` 地址 |
-| `--platform-namespace` | `workspace-system` | 平台 ConfigMap 所在命名空间 |
-| `--platform-configmap` | `workspace-platform` | 平台 ConfigMap 名称 |
+| `--default-retention` | `168h` | 全局默认回收站保留时长（支持 Go duration 与天单位如 `7d`、`1d12h`，需为正值） |
 | `--leader-elect` | `false` | 开启 Leader 选举 |
 | `--metrics-secure` | `true` | metrics 端点使用 HTTPS 并启用 authn/authz |
 | `--enable-http2` | `false` | 是否对 metrics 服务开启 HTTP/2 |
@@ -47,9 +46,8 @@ helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
   - `PersistentVolumeClaim`：读写与创建/删除（`get`/`list`/`watch`/`create`/`delete`）
   - `TrashedVolume`：读取与创建/删除（`get`/`list`/`watch`/`create`/`delete`，**无 `update`/`patch` 权限**）
   - `Event`：创建与更新
-  - `Namespace` 与 `Workspace`：只读
-  - 平台 ConfigMap `workspace-platform`：单对象只读（不缓存全集群 ConfigMap）
-- **租户聚合角色**：Chart 安装聚合 ClusterRole，自动聚合至内置 `view`/`edit`/`admin` 角色：
+  - `Namespace`：只读（读取 UID、`trash=skip` 标签与 `retention` 注解）
+- **租户聚合角色**（`rbac.aggregateToDefaultRoles=true` 时启用）：Chart 安装聚合 ClusterRole，自动聚合至内置 `view`/`edit`/`admin` 角色：
   - `view`：`trashedvolumes` 只读（`get`/`list`/`watch`）
   - `edit` / `admin`：额外授予 `patch`/`update`（用于设置 `spec.restore=true`）；**不授予 `create` 和 `delete`**
 

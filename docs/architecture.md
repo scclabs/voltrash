@@ -40,8 +40,7 @@ PV 进入 Released
 
 入站时若 PV 上尚未有 `voltrash.scclabs.dev/expire-at`，控制器按以下顺序解析保留时长：
 
-1. 通过 `claimRef.Namespace` 对应命名空间上的 `workspace.scclabs.dev/name`（或兼容旧标签 `workspace.scclabs.dev/project`）定位 `Workspace`（`workspace.scclabs.dev/v1alpha1`），读取 `spec.trashRetention`。
-2. 若未配置或命名空间已不存在，则读取 `--platform-namespace` 命名空间（Chart 默认随 `.Release.Namespace`）下 ConfigMap `workspace-platform` 中 `config.yaml` 的 `trashRetention` 字段。
-3. 若仍未配置，则默认回退 `7d`（168 小时）。
+1. 读取 `claimRef.Namespace` 对应 Namespace 的 `voltrash.scclabs.dev/retention` 注解（支持 Go duration 如 `168h`、`30m` 与天单位如 `7d`、`1d12h`，需为正值）。
+2. 若未配置、值非法或命名空间已不存在，则回退 Manager 的 `--default-retention` 参数（默认 `168h`，即 7 天）。
 
-控制器仅从平台配置读取 `trashRetention`，忽略其他无关字段。
+上层多租户平台只需将租户级保留期同步渲染到对应 Namespace 的 `voltrash.scclabs.dev/retention` 注解，即可实现差异化保留期，无需 `voltrash` 感知外部平台 CRD 或 ConfigMap。

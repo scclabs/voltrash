@@ -17,11 +17,14 @@ leaderElection: false
 # Extra arguments for the manager binary.
 extraArgs: []
 
-# The platform ConfigMap that workspace renders. Only its trashRetention is read,
-# for volumes trashed without a Workspace retention. Empty namespace defaults to .Release.Namespace.
-platform:
-  namespace: ""
-  configMap: workspace-platform
+# Default retention duration for trashed volumes (e.g. 168h, 7d, 1d12h).
+# Can be overridden per Namespace via annotation voltrash.scclabs.dev/retention.
+defaultRetention: 168h
+
+rbac:
+  # Install aggregated ClusterRoles that automatically aggregate into the
+  # built-in Kubernetes view/edit/admin roles.
+  aggregateToDefaultRoles: true
 
 resources:
   requests:

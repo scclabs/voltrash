@@ -4,19 +4,22 @@ package trash
 
 import (
 	"context"
+	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
+	// DefaultRetention is kept when neither the Namespace annotation nor the
+	// operator flag specifies a positive retention duration.
+	DefaultRetention = 7 * 24 * time.Hour
+
 	// LabelManaged marks a PersistentVolume whose reclaim policy voltrash
 	// changed from Delete to Retain.
 	LabelManaged = "voltrash.scclabs.dev/managed"
@@ -30,10 +33,9 @@ const (
 	// ValueSkip opts a PVC or Namespace out of trash management.
 	ValueSkip = "skip"
 
-	// LabelWorkspace names the Workspace owning a namespace.
-	LabelWorkspace = "workspace.scclabs.dev/name"
-	// LabelLegacyWorkspace is the fallback workspace label on older namespaces.
-	LabelLegacyWorkspace = "workspace.scclabs.dev/project"
+	// AnnotationRetention overrides the default trash retention on a Namespace
+	// (e.g. "72h", "7d", "1d12h").
+	AnnotationRetention = "voltrash.scclabs.dev/retention"
 
 	// AnnotationOriginalReclaimPolicy records a managed PV's reclaim policy
 	// before voltrash changed it to Retain.
@@ -64,16 +66,11 @@ const (
 	// TrashedVolume views that no live Kubernetes object can match.
 	AbandonedUID types.UID = "00000000-0000-0000-0000-000000000000"
 
+	dayDuration            = 24 * time.Hour
 	compactTimestampLayout = "20060102T150405Z"
 	maxTrashedVolumeName   = 63
 	uidSuffixLength        = 8
 )
-
-var workspaceGVK = schema.GroupVersionKind{
-	Group:   "workspace.scclabs.dev",
-	Version: "v1alpha1",
-	Kind:    "Workspace",
-}
 
 // IsManaged reports whether the labels mark a PersistentVolume as managed by voltrash.
 func IsManaged(labels map[string]string) bool {
@@ -164,36 +161,80 @@ func TrashedVolumeName(claimName string, claimUID types.UID) string {
 	return prefix + "-" + suffix
 }
 
+// ParseDuration parses a positive duration string supporting standard Go
+// duration units (e.g. "168h", "30m", "1h30m") as well as a leading integer
+// day component (e.g. "7d", "1d12h").
+func ParseDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	if idx := strings.IndexByte(s, 'd'); idx >= 0 {
+		if idx == 0 {
+			return 0, fmt.Errorf("invalid duration %q", raw)
+		}
+		dayPart := s[:idx]
+		for i := range len(dayPart) {
+			if dayPart[i] < '0' || dayPart[i] > '9' {
+				return 0, fmt.Errorf("invalid duration %q", raw)
+			}
+		}
+		days, err := strconv.ParseInt(dayPart, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid duration %q: %w", raw, err)
+		}
+		const maxDays = math.MaxInt64 / int64(dayDuration)
+		if days > maxDays {
+			return 0, fmt.Errorf("duration %q overflows", raw)
+		}
+		total := time.Duration(days) * dayDuration
+		if rest := s[idx+1:]; rest != "" {
+			if rest[0] == '+' || rest[0] == '-' {
+				return 0, fmt.Errorf("invalid duration %q", raw)
+			}
+			rem, err := time.ParseDuration(rest)
+			if err != nil {
+				return 0, fmt.Errorf("invalid duration %q: %w", raw, err)
+			}
+			if rem < 0 || total > math.MaxInt64-rem {
+				return 0, fmt.Errorf("invalid duration %q", raw)
+			}
+			total += rem
+		}
+		if total <= 0 {
+			return 0, fmt.Errorf("duration %q must be positive", raw)
+		}
+		return total, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q: %w", raw, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("duration %q must be positive", raw)
+	}
+	return d, nil
+}
+
 // Retention returns how long a volume trashed in namespace ns is kept: the
-// owning workspace's spec.trashRetention when set, else platformDefault. A
-// missing namespace, missing workspace, or unregistered Workspace CRD yields platformDefault.
-func Retention(ctx context.Context, c client.Reader, ns string, platformDefault time.Duration) (time.Duration, error) {
+// Namespace's voltrash.scclabs.dev/retention annotation when valid and positive,
+// else defaultRetention (or DefaultRetention when defaultRetention <= 0). A
+// missing namespace yields the default.
+func Retention(ctx context.Context, c client.Reader, ns string, defaultRetention time.Duration) (time.Duration, error) {
+	if defaultRetention <= 0 {
+		defaultRetention = DefaultRetention
+	}
 	nsObj := &corev1.Namespace{}
 	if err := c.Get(ctx, types.NamespacedName{Name: ns}, nsObj); err != nil {
-		return platformDefault, client.IgnoreNotFound(err)
+		return defaultRetention, client.IgnoreNotFound(err)
 	}
-	name := nsObj.Labels[LabelWorkspace]
-	if name == "" {
-		name = nsObj.Labels[LabelLegacyWorkspace]
+	raw := nsObj.Annotations[AnnotationRetention]
+	if raw == "" {
+		return defaultRetention, nil
 	}
-	if name == "" {
-		return platformDefault, nil
-	}
-	ws := &unstructured.Unstructured{}
-	ws.SetGroupVersionKind(workspaceGVK)
-	if err := c.Get(ctx, types.NamespacedName{Name: name}, ws); err != nil {
-		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
-			return platformDefault, nil
-		}
-		return 0, err
-	}
-	raw, found, err := unstructured.NestedString(ws.Object, "spec", "trashRetention")
-	if err != nil || !found || raw == "" {
-		return platformDefault, nil
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return platformDefault, nil
+	d, err := ParseDuration(raw)
+	if err != nil {
+		return defaultRetention, nil
 	}
 	return d, nil
 }

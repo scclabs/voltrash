@@ -11,10 +11,8 @@ endif
 # CONTAINER_TOOL defines the container tool to be used for building images.
 CONTAINER_TOOL ?= docker
 
-# PLATFORM_NAMESPACE and PLATFORM_CONFIGMAP locate the platform ConfigMap that
-# `make run` reads for the default trash retention.
-PLATFORM_NAMESPACE ?= workspace-system
-PLATFORM_CONFIGMAP ?= workspace-platform
+# DEFAULT_RETENTION sets the default trash retention used by `make run`.
+DEFAULT_RETENTION ?= 168h
 
 # Setting SHELL to bash allows bash commands to be executed by recipes.
 SHELL = /usr/bin/env bash -o pipefail
@@ -71,7 +69,7 @@ build: manifests generate fmt vet ## Build the manager binary.
 
 .PHONY: run
 run: manifests generate fmt vet ## Run the operator from your host against the current kubeconfig context.
-	go run ./cmd/main.go --platform-namespace "$(PLATFORM_NAMESPACE)" --platform-configmap "$(PLATFORM_CONFIGMAP)"
+	go run ./cmd/main.go --default-retention "$(DEFAULT_RETENTION)"
 
 .PHONY: docker-build
 docker-build: ## Build the manager image.
@@ -94,7 +92,7 @@ helm-lint: ## Lint the Helm chart.
 
 .PHONY: helm-template
 helm-template: ## Render the Helm chart with its default values.
-	$(HELM) template voltrash $(CHART_DIR) --namespace workspace-system
+	$(HELM) template voltrash $(CHART_DIR) --namespace voltrash-system
 
 .PHONY: helm-package
 helm-package: ## Package the Helm chart into dist/.

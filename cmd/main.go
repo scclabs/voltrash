@@ -38,8 +38,8 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
-	"github.com/scclabs/voltrash/internal/config"
 	"github.com/scclabs/voltrash/internal/controller"
+	"github.com/scclabs/voltrash/internal/trash"
 )
 
 var (
@@ -55,8 +55,7 @@ func init() {
 func main() {
 	var metricsAddr string
 	var probeAddr string
-	var platformNamespace string
-	var platformConfigMap string
+	var defaultRetentionRaw string
 	var enableLeaderElection bool
 	var secureMetrics bool
 	var enableHTTP2 bool
@@ -66,10 +65,9 @@ func main() {
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
-	flag.StringVar(&platformNamespace, "platform-namespace", "workspace-system",
-		"The namespace of the platform ConfigMap that workspace renders.")
-	flag.StringVar(&platformConfigMap, "platform-configmap", config.DefaultConfigMapName,
-		"The name of the platform ConfigMap. Only its trashRetention is read.")
+	flag.StringVar(&defaultRetentionRaw, "default-retention", "168h",
+		"Default retention duration for trashed volumes when not overridden by Namespace annotation "+
+			trash.AnnotationRetention+" (e.g. 168h, 7d).")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
@@ -90,6 +88,12 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	defaultRetention, err := trash.ParseDuration(defaultRetentionRaw)
+	if err != nil {
+		setupLog.Error(err, "Invalid --default-retention value", "value", defaultRetentionRaw)
+		os.Exit(1)
+	}
 
 	// HTTP/2 is disabled unless asked for, to be safe from the HTTP/2 Stream
 	// Cancellation and Rapid Reset CVEs. See:
@@ -143,12 +147,8 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.TrashReconciler{
-		Client: mgr.GetClient(),
-		Config: &config.Loader{
-			Reader:    mgr.GetAPIReader(),
-			Namespace: platformNamespace,
-			Name:      platformConfigMap,
-		},
+		Client:                  mgr.GetClient(),
+		DefaultRetention:        defaultRetention,
 		Recorder:                mgr.GetEventRecorder("voltrash.scclabs.dev/trash"),
 		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {

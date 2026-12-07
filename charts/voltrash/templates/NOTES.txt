@@ -3,8 +3,8 @@ voltrash {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace
 It protects dynamically provisioned PersistentVolumes by switching them to
 Retain while Bound, creates TrashedVolume (vt) records when claims are deleted,
 supports self-service restoration, and releases expired volumes back to Delete.
-Retention comes from the owning Workspace's spec.trashRetention, else from the
-platform config in {{ .Values.platform.namespace | default .Release.Namespace }}/{{ .Values.platform.configMap }}.
+Retention comes from the Namespace annotation voltrash.scclabs.dev/retention
+(e.g. "72h", "7d"), falling back to the default {{ .Values.defaultRetention }}.
 
 Check the operator:
 

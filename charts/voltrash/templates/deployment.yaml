@@ -43,8 +43,7 @@ spec:
           args:
             - --metrics-bind-address=0
             - --health-probe-bind-address=:8081
-            - --platform-namespace={{ .Values.platform.namespace | default .Release.Namespace }}
-            - --platform-configmap={{ .Values.platform.configMap }}
+            - --default-retention={{ .Values.defaultRetention }}
             - --leader-elect={{ .Values.leaderElection }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
