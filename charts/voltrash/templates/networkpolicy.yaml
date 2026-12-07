@@ -1,0 +1,31 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "voltrash.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voltrash.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "voltrash.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  {{- if .Values.metrics.enabled }}
+  ingress:
+    - from:
+        {{- if .Values.networkPolicy.metricsIngressFrom }}
+        {{- toYaml .Values.networkPolicy.metricsIngressFrom | nindent 8 }}
+        {{- else }}
+        - namespaceSelector:
+            matchLabels:
+              metrics: enabled
+        {{- end }}
+      ports:
+        - port: {{ include "voltrash.metricsPort" . }}
+          protocol: TCP
+  {{- else }}
+  ingress: []
+  {{- end }}
+{{- end }}

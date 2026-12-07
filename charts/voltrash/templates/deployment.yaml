@@ -30,6 +30,9 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "voltrash.fullname" . }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -53,6 +56,27 @@ spec:
             - --default-retention={{ .Values.defaultRetention }}
             - --max-retention={{ .Values.maxRetention }}
             - --allow-purge={{ .Values.allowPurge }}
+            - --pause-expiry={{ .Values.pauseExpiry }}
+            - --expiring-soon-threshold={{ .Values.expiringSoonThreshold }}
+            {{- with .Values.protection }}
+            {{- if .includeStorageClasses }}
+            - --include-storage-classes={{ join "," .includeStorageClasses }}
+            {{- end }}
+            {{- if .excludeStorageClasses }}
+            - --exclude-storage-classes={{ join "," .excludeStorageClasses }}
+            {{- end }}
+            {{- if .excludeNamespaces }}
+            - --exclude-namespaces={{ join "," .excludeNamespaces }}
+            {{- end }}
+            {{- if .namespaceSelector }}
+            - {{ printf "--namespace-selector=%s" .namespaceSelector | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.quota }}
+            - --max-trashed-volumes-per-namespace={{ .maxTrashedVolumesPerNamespace | default 0 | int64 }}
+            - --max-trashed-bytes-per-namespace={{ .maxTrashedBytesPerNamespace | default "0" }}
+            - --quota-exceeded-policy={{ .exceededPolicy | default "skip" }}
+            {{- end }}
             - --leader-elect={{ .Values.leaderElection }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
@@ -96,5 +120,9 @@ spec:
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
       {{- end }}

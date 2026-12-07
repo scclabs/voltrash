@@ -1,0 +1,54 @@
+{{- if and .Values.metrics.enabled .Values.metrics.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "voltrash.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "voltrash.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: {{ include "voltrash.fullname" . }}.rules
+      rules:
+        - alert: VoltrashOverdueTrashedVolumes
+          expr: sum(voltrash_overdue_trashed_volumes) > 0
+          for: {{ .Values.metrics.prometheusRule.overdueFor }}
+          labels:
+            severity: warning
+          annotations:
+            summary: "Voltrash has overdue trashed volumes awaiting reclamation"
+            description: "{{`{{ $value }}`}} trashed PersistentVolume(s) are past their expire-at timestamp. Check whether --pause-expiry is enabled or inspect controller logs for reclamation errors."
+        - alert: VoltrashExpiryPaused
+          expr: voltrash_expiry_paused == 1
+          for: {{ .Values.metrics.prometheusRule.pausedFor }}
+          labels:
+            severity: warning
+          annotations:
+            summary: "Voltrash automatic expiry is paused"
+            description: "Voltrash has been running with --pause-expiry=true for more than {{ .Values.metrics.prometheusRule.pausedFor }}. Expired volumes will remain retained until automatic expiry is re-enabled."
+        - alert: VoltrashOrphanTrashedVolumes
+          expr: sum(voltrash_orphan_trashed_volumes) > 0
+          for: {{ .Values.metrics.prometheusRule.orphanFor }}
+          labels:
+            severity: info
+          annotations:
+            summary: "Voltrash has orphaned trashed volumes without active TrashedVolume views"
+            description: "{{`{{ $value }}`}} trashed PersistentVolume(s) have no active owning TrashedVolume (e.g. after Namespace deletion or recreation). Inspect them with `kubectl voltrash list --orphans`."
+        - alert: VoltrashRestoreInvalidSpike
+          expr: 'increase(voltrash_operations_total{operation=~"restore|purge",result="invalid"}[15m]) > 0'
+          labels:
+            severity: warning
+          annotations:
+            summary: "Voltrash rejected invalid restore or purge requests"
+            description: "Voltrash rejected {{`{{ $labels.operation }}`}} requests due to ownership, namespace UID, or view UID validation failures in the last 15 minutes. Investigate forged TrashedVolume objects or namespace recreation."
+        - alert: VoltrashQuotaExceeded
+          expr: 'increase(voltrash_operations_total{operation="quota",result=~"exceeded|evicted"}[15m]) > 0'
+          labels:
+            severity: warning
+          annotations:
+            summary: "Voltrash per-namespace trash quota was exceeded or triggered eviction"
+            description: "One or more namespaces hit their voltrash trash quota (result={{`{{ $labels.result }}`}}) in the last 15 minutes. Review namespace trash consumption or adjust quota limits."
+{{- end }}
