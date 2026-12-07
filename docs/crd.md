@@ -11,7 +11,7 @@ apiVersion: voltrash.scclabs.dev/v1alpha1
 kind: TrashedVolume
 metadata:
   name: data-0-8f9e1a2b
-  namespace: ws-demo
+  namespace: demo
 spec:
   # 以下只读快照字段由控制器创建并通过 CEL（self == oldSelf）锁定不可变
   claimName: data-0
@@ -57,12 +57,16 @@ kubectl patch vt <name> --type=merge -p '{"spec":{"restore":true,"restoreClaimNa
 
 # 跳过回收站直接硬删某个 PVC（给 PVC 或整个 Namespace 打标，待 PV 回收策略还原为 Delete 后再删）
 kubectl label pvc <name> voltrash.scclabs.dev/trash=skip
+
+# 为指定 Namespace 设置自定义保留期（覆盖全局 --default-retention）
+kubectl annotate ns <namespace> voltrash.scclabs.dev/retention=72h
 ```
 
 ## 元数据契约
 
 | 位置 | Key | 含义 |
 | --- | --- | --- |
+| Namespace Annotation | `voltrash.scclabs.dev/retention` | 覆盖该命名空间的回收站保留时长（支持 Go duration 如 `72h`、`168h` 或天单位如 `7d`、`1d12h`；非法或非正值回退全局默认） |
 | PVC / Namespace Label | `voltrash.scclabs.dev/trash=skip` | 跳过回收站：将托管 PV 恢复为原回收策略并取消托管 |
 | PVC Label | `voltrash.scclabs.dev/trash=true` | 旧版兼容：将 PVC 上的 `expire-at` / `trashed-at` 复制到 PV 后删除 PVC（`Pending` 状态直接删除） |
 | PV Label | `voltrash.scclabs.dev/managed=true` | 该 PV 由 `voltrash` 托管（已从 `Delete` 改为 `Retain`） |

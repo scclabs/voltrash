@@ -90,24 +90,29 @@ func transformPV(obj any) (any, error) {
 	return pv, nil
 }
 
+func keepVoltrashAnnotations(annotations map[string]string) map[string]string {
+	if len(annotations) == 0 {
+		return nil
+	}
+	var kept map[string]string
+	for k, v := range annotations {
+		if strings.HasPrefix(k, annotationPrefix) {
+			if kept == nil {
+				kept = make(map[string]string, 2)
+			}
+			kept[k] = v
+		}
+	}
+	return kept
+}
+
 func transformPVC(obj any) (any, error) {
 	obj, _ = stripCommonMetadata(obj)
 	pvc, ok := obj.(*corev1.PersistentVolumeClaim)
 	if !ok {
 		return obj, nil
 	}
-	if len(pvc.Annotations) > 0 {
-		var kept map[string]string
-		for k, v := range pvc.Annotations {
-			if strings.HasPrefix(k, annotationPrefix) {
-				if kept == nil {
-					kept = make(map[string]string, 2)
-				}
-				kept[k] = v
-			}
-		}
-		pvc.Annotations = kept
-	}
+	pvc.Annotations = keepVoltrashAnnotations(pvc.Annotations)
 	pvc.Spec = corev1.PersistentVolumeClaimSpec{
 		VolumeName: pvc.Spec.VolumeName,
 	}
@@ -123,7 +128,7 @@ func transformNamespace(obj any) (any, error) {
 	if !ok {
 		return obj, nil
 	}
-	ns.Annotations = nil
+	ns.Annotations = keepVoltrashAnnotations(ns.Annotations)
 	ns.Spec = corev1.NamespaceSpec{}
 	ns.Status = corev1.NamespaceStatus{}
 	return ns, nil

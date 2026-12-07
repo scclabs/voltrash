@@ -14,7 +14,7 @@ Kubernetes 存储卷回收站算子（API 组 `voltrash.scclabs.dev/v1alpha1`，
 
 - **无侵入原生保护**：无需拦截 PVC Finalizer，不依赖自定义 Pod Watch；控制器宕机或卸载时不会阻塞删除，也不会误删数据。
 - **一次性视图与防越权**：每个回收站 PV 仅创建一次 `TrashedVolume` 并校验 `namespace-uid`，防止命名空间删后重建越权恢复。
-- **两级保留期解析**：优先读取所属 `Workspace.spec.trashRetention`，否则回退平台 ConfigMap `workspace-platform` 的 `trashRetention`（默认 `7d`）。
+- **两级保留期解析**：优先读取所属 Namespace 的 `voltrash.scclabs.dev/retention` 注解（支持如 `72h`、`7d`、`1d12h`），否则回退全局默认值 `--default-retention`（默认 `168h`，即 7 天）。
 
 ## 快速开始
 
@@ -24,13 +24,13 @@ Kubernetes 存储卷回收站算子（API 组 `voltrash.scclabs.dev/v1alpha1`，
 helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
   --version 0.5.1 \
   --namespace voltrash-system --create-namespace \
-  --set platform.namespace=workspace-system
+  --set defaultRetention=168h
 ```
 
 查看与恢复回收站卷：
 
 ```bash
-# 查看与恢复回收站卷：
+# 查看当前命名空间回收站卷
 kubectl get vt
 
 # 原名恢复
@@ -38,6 +38,9 @@ kubectl patch vt <name> --type=merge -p '{"spec":{"restore":true}}'
 
 # 原名已被占用时改名恢复
 kubectl patch vt <name> --type=merge -p '{"spec":{"restore":true,"restoreClaimName":"data-0-old"}}'
+
+# 为指定 Namespace 自定义保留期（覆盖全局默认值）
+kubectl annotate ns <ns> voltrash.scclabs.dev/retention=72h
 
 # 跳过回收站直接硬删 PVC（待 PV 回收策略还原为 Delete 后再删）
 kubectl label pvc <name> voltrash.scclabs.dev/trash=skip

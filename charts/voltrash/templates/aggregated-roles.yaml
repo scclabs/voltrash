@@ -1,3 +1,4 @@
+{{- if .Values.rbac.aggregateToDefaultRoles }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -34,3 +35,4 @@ rules:
   - watch
   - patch
   - update
+{{- end }}

@@ -37,7 +37,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
-	"github.com/scclabs/voltrash/internal/config"
 	"github.com/scclabs/voltrash/internal/trash"
 )
 
@@ -52,14 +51,13 @@ const (
 // request, and releasing expired volumes back to their original reclaim policy.
 type TrashReconciler struct {
 	client.Client
-	Config                  *config.Loader
+	DefaultRetention        time.Duration
 	Recorder                events.EventRecorder
 	Now                     func() time.Time
 	MaxConcurrentReconciles int
 }
 
 // +kubebuilder:rbac:groups=voltrash.scclabs.dev,resources=trashedvolumes,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
@@ -71,11 +69,7 @@ func (r *TrashReconciler) now() time.Time {
 }
 
 func (r *TrashReconciler) retention(ctx context.Context, ns string) (time.Duration, error) {
-	cfg, err := r.Config.Get(ctx)
-	if err != nil {
-		return 0, err
-	}
-	return trash.Retention(ctx, r.Client, ns, cfg.TrashRetention.Duration)
+	return trash.Retention(ctx, r.Client, ns, r.DefaultRetention)
 }
 
 func (r *TrashReconciler) recordRestoreWarning(regarding, related client.Object, reason, note string, args ...any) {

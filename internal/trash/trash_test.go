@@ -8,9 +8,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -22,21 +20,7 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	if err := corev1.AddToScheme(s); err != nil {
 		t.Fatal(err)
 	}
-	s.AddKnownTypeWithName(
-		schema.GroupVersionKind{Group: "workspace.scclabs.dev", Version: "v1alpha1", Kind: "Workspace"},
-		&unstructured.Unstructured{},
-	)
 	return s
-}
-
-func newWorkspaceObj(name, trashRetention string) *unstructured.Unstructured {
-	ws := &unstructured.Unstructured{}
-	ws.SetGroupVersionKind(workspaceGVK)
-	ws.SetName(name)
-	if trashRetention != "" {
-		ws.Object["spec"] = map[string]any{"trashRetention": trashRetention}
-	}
-	return ws
 }
 
 func TestLabelHelpers(t *testing.T) {
@@ -160,69 +144,133 @@ func TestRestoreTarget(t *testing.T) {
 	}
 }
 
+func TestParseDuration(t *testing.T) {
+	tests := []struct {
+		raw     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{raw: "168h", want: 7 * 24 * time.Hour},
+		{raw: "1h30m", want: 90 * time.Minute},
+		{raw: " 72h ", want: 72 * time.Hour},
+		{raw: "7d", want: 7 * 24 * time.Hour},
+		{raw: "30d", want: 30 * 24 * time.Hour},
+		{raw: "1d12h", want: 36 * time.Hour},
+		{raw: "0d30m", want: 30 * time.Minute},
+		{raw: "", wantErr: true},
+		{raw: "   ", wantErr: true},
+		{raw: "0h", wantErr: true},
+		{raw: "0d", wantErr: true},
+		{raw: "-5h", wantErr: true},
+		{raw: "-1d", wantErr: true},
+		{raw: "d", wantErr: true},
+		{raw: "1d-2h", wantErr: true},
+		{raw: "1d+2h", wantErr: true},
+		{raw: "1.5d", wantErr: true},
+		{raw: "1d2d", wantErr: true},
+		{raw: "forever", wantErr: true},
+		{raw: "999999999999d", wantErr: true},
+		{raw: "106751d23h47m17s", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.raw, func(t *testing.T) {
+			got, err := ParseDuration(tt.raw)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ParseDuration(%q) error = %v, wantErr %v", tt.raw, err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Errorf("ParseDuration(%q) = %v, want %v", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRetention(t *testing.T) {
-	const platform = 7 * 24 * time.Hour
+	const fallback = 24 * time.Hour
 
 	tests := []struct {
-		name    string
-		objects []client.Object
-		ns      string
-		want    time.Duration
+		name             string
+		objects          []client.Object
+		ns               string
+		defaultRetention time.Duration
+		want             time.Duration
 	}{
 		{
-			name: "workspace retention overrides the platform default",
+			name: "namespace retention annotation with Go duration overrides default",
 			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-demo", Labels: map[string]string{LabelWorkspace: "demo"}}},
-				newWorkspaceObj("demo", "1h0m0s"),
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+					Name:        "ns-demo",
+					Annotations: map[string]string{AnnotationRetention: "1h0m0s"},
+				}},
 			},
-			ns:   "ws-demo",
-			want: time.Hour,
+			ns:               "ns-demo",
+			defaultRetention: fallback,
+			want:             time.Hour,
 		},
 		{
-			name: "legacy workspace label fallback works",
+			name: "namespace retention annotation with day unit overrides default",
 			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-demo", Labels: map[string]string{LabelLegacyWorkspace: "demo"}}},
-				newWorkspaceObj("demo", "2h"),
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+					Name:        "ns-days",
+					Annotations: map[string]string{AnnotationRetention: "3d"},
+				}},
 			},
-			ns:   "ws-demo",
-			want: 2 * time.Hour,
+			ns:               "ns-days",
+			defaultRetention: fallback,
+			want:             72 * time.Hour,
 		},
 		{
-			name: "workspace without retention uses the platform default",
+			name: "namespace without retention annotation uses default",
 			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-demo", Labels: map[string]string{LabelWorkspace: "demo"}}},
-				newWorkspaceObj("demo", ""),
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-plain"}},
 			},
-			ns:   "ws-demo",
-			want: platform,
+			ns:               "ns-plain",
+			defaultRetention: fallback,
+			want:             fallback,
 		},
 		{
-			name: "namespace without workspace label uses the platform default",
+			name: "invalid namespace retention annotation falls back to default",
 			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-plain"}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+					Name:        "ns-bad",
+					Annotations: map[string]string{AnnotationRetention: "forever"},
+				}},
 			},
-			ns:   "ws-plain",
-			want: platform,
+			ns:               "ns-bad",
+			defaultRetention: fallback,
+			want:             fallback,
 		},
 		{
-			name: "missing workspace uses the platform default",
+			name: "non-positive namespace retention annotation falls back to default",
 			objects: []client.Object{
-				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-gone", Labels: map[string]string{LabelWorkspace: "gone"}}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+					Name:        "ns-neg",
+					Annotations: map[string]string{AnnotationRetention: "-2h"},
+				}},
 			},
-			ns:   "ws-gone",
-			want: platform,
+			ns:               "ns-neg",
+			defaultRetention: fallback,
+			want:             fallback,
 		},
 		{
-			name:    "missing namespace uses the platform default",
-			objects: nil,
-			ns:      "nowhere",
-			want:    platform,
+			name:             "missing namespace uses default",
+			objects:          nil,
+			ns:               "nowhere",
+			defaultRetention: fallback,
+			want:             fallback,
+		},
+		{
+			name:             "non-positive defaultRetention falls back to DefaultRetention",
+			objects:          nil,
+			ns:               "nowhere",
+			defaultRetention: 0,
+			want:             DefaultRetention,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(tt.objects...).Build()
-			got, err := Retention(context.Background(), c, tt.ns, platform)
+			got, err := Retention(context.Background(), c, tt.ns, tt.defaultRetention)
 			if err != nil {
 				t.Fatal(err)
 			}
