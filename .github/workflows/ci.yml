@@ -98,7 +98,10 @@ jobs:
         run: make helm-lint
 
       - name: Render Helm chart with default values
-        run: make helm-template >/dev/null
+        run: |
+          make helm-template >/dev/null
+          # Umbrella charts pass `voltrash.enabled` via Chart.yaml `condition: voltrash.enabled`.
+          helm template voltrash charts/voltrash --namespace voltrash-system --set enabled=true >/dev/null
 
       - name: Render Helm chart with production options and safety guardrails
         run: |
