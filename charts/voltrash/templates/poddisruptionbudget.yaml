@@ -5,10 +5,16 @@
 {{- $hasMax := and (not (kindIs "invalid" $maxUnavailable)) (ne (toString $maxUnavailable) "") -}}
 {{- $hasMin := and (not (kindIs "invalid" $minAvailable)) (ne (toString $minAvailable) "") -}}
 {{- if gt $replicas 0 -}}
-  {{- if and $hasMax (not (kindIs "string" $maxUnavailable)) (le (int $maxUnavailable) 0) -}}
-    {{- fail "podDisruptionBudget with maxUnavailable<=0 blocks node drains" -}}
-  {{- else if and (not $hasMax) $hasMin (not (kindIs "string" $minAvailable)) (ge (int $minAvailable) $replicas) -}}
-    {{- fail "podDisruptionBudget with minAvailable>=replicas blocks node drains; increase replicas (with leaderElection=true), lower minAvailable, or disable podDisruptionBudget" -}}
+  {{- if $hasMax -}}
+    {{- $maxStr := trim (toString $maxUnavailable) -}}
+    {{- if or (eq $maxStr "0%") (and (not (hasSuffix "%" $maxStr)) (le (int $maxUnavailable) 0)) -}}
+      {{- fail "podDisruptionBudget with maxUnavailable<=0 blocks node drains" -}}
+    {{- end -}}
+  {{- else if $hasMin -}}
+    {{- $minStr := trim (toString $minAvailable) -}}
+    {{- if or (eq $minStr "100%") (and (not (hasSuffix "%" $minStr)) (ge (int $minAvailable) $replicas)) -}}
+      {{- fail "podDisruptionBudget with minAvailable>=replicas blocks node drains; increase replicas (with leaderElection=true), lower minAvailable, or disable podDisruptionBudget" -}}
+    {{- end -}}
   {{- end -}}
 {{- end -}}
 apiVersion: policy/v1

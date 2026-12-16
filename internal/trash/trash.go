@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -102,6 +103,10 @@ const (
 	// AnnotationClaimUID records the UID of the deleted claim of a trashed PV,
 	// used to release the PV again if a restore is abandoned.
 	AnnotationClaimUID = "voltrash.scclabs.dev/claim-uid"
+	// AnnotationPurging marks a trashed PV whose explicit spec.purge=true was
+	// authorized, ensuring crash/conflict recovery finishes reclamation even when
+	// --pause-expiry=true is enabled.
+	AnnotationPurging = "voltrash.scclabs.dev/purging"
 	// AnnotationRestoredFrom marks a PVC created by restoring a TrashedVolume.
 	AnnotationRestoredFrom = "voltrash.scclabs.dev/restored-from"
 
@@ -152,23 +157,51 @@ type OrphanCheckInput struct {
 // Only managed, trashed, Released PVs are considered; non-qualifying PVs return ("", false).
 // Precedence preserves root cause: NamespaceMissing -> NamespaceRecreated -> ViewAbandoned -> ViewMissing -> ViewMismatch.
 func ClassifyOrphan(in OrphanCheckInput) (OrphanReason, bool) {
-	if !IsManaged(in.PVLabels) || !IsTrashed(in.PVLabels) || in.PVPhase != corev1.VolumeReleased {
+	return ClassifyOrphanFields(
+		in.PVName,
+		in.PVPhase,
+		IsManaged(in.PVLabels),
+		IsTrashed(in.PVLabels),
+		types.UID(in.PVAnnotations[AnnotationNamespaceUID]),
+		types.UID(in.PVAnnotations[AnnotationTrashedVolumeUID]),
+		in.LiveNamespaceUID,
+		in.NamespaceExists,
+		in.NamespaceDeleting,
+		in.LiveTVUID,
+		in.TVExists,
+		in.TVDeleting,
+		in.TVVolumeName,
+	)
+}
+
+// ClassifyOrphanFields evaluates the shared orphan contract directly from pre-extracted
+// scalar fields without allocating intermediate label or annotation maps.
+func ClassifyOrphanFields(
+	pvName string,
+	pvPhase corev1.PersistentVolumePhase,
+	managed, trashed bool,
+	origNSUID, expectedTVUID, liveNSUID types.UID,
+	nsExists, nsDeleting bool,
+	liveTVUID types.UID,
+	tvExists, tvDeleting bool,
+	tvVolumeName string,
+) (OrphanReason, bool) {
+	if !managed || !trashed || pvPhase != corev1.VolumeReleased {
 		return "", false
 	}
-	if !in.NamespaceExists || in.NamespaceDeleting {
+	if !nsExists || nsDeleting {
 		return OrphanReasonNamespaceMissing, true
 	}
-	if origNSUID := types.UID(in.PVAnnotations[AnnotationNamespaceUID]); origNSUID == "" || in.LiveNamespaceUID != origNSUID {
+	if origNSUID == "" || liveNSUID != origNSUID {
 		return OrphanReasonNamespaceRecreated, true
 	}
-	tvUID := types.UID(in.PVAnnotations[AnnotationTrashedVolumeUID])
-	if tvUID == AbandonedUID {
+	if expectedTVUID == AbandonedUID {
 		return OrphanReasonViewAbandoned, true
 	}
-	if tvUID == "" || !in.TVExists || in.TVDeleting {
+	if expectedTVUID == "" || !tvExists || tvDeleting {
 		return OrphanReasonViewMissing, true
 	}
-	if in.LiveTVUID != tvUID || (in.TVVolumeName != "" && in.TVVolumeName != in.PVName) {
+	if liveTVUID != expectedTVUID || (tvVolumeName != "" && tvVolumeName != pvName) {
 		return OrphanReasonViewMismatch, true
 	}
 	return "", false
@@ -459,7 +492,8 @@ func ValidateRestoreLabels(labels map[string]string) error {
 }
 
 // ValidateRestoreAnnotations validates tenant-supplied spec.restoreAnnotations
-// entries against count, reserved-prefix, key syntax, and value size constraints.
+// entries against count, reserved-prefix, key syntax, UTF-8 validity, and
+// character-count constraints (matching CRD CEL size(self[k]) <= 1024).
 func ValidateRestoreAnnotations(annotations map[string]string) error {
 	if len(annotations) > MaxRestoreMetadataEntries {
 		return fmt.Errorf("restoreAnnotations has %d entries; maximum is %d", len(annotations), MaxRestoreMetadataEntries)
@@ -471,8 +505,11 @@ func ValidateRestoreAnnotations(annotations map[string]string) error {
 		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
 			return fmt.Errorf("invalid restoreAnnotations key %q: %s", k, strings.Join(errs, "; "))
 		}
-		if len(v) > MaxRestoreAnnotationValueLen {
-			return fmt.Errorf("restoreAnnotations value for %q exceeds %d bytes", k, MaxRestoreAnnotationValueLen)
+		if !utf8.ValidString(v) {
+			return fmt.Errorf("restoreAnnotations value for %q is not valid UTF-8", k)
+		}
+		if utf8.RuneCountInString(v) > MaxRestoreAnnotationValueLen {
+			return fmt.Errorf("restoreAnnotations value for %q exceeds %d characters", k, MaxRestoreAnnotationValueLen)
 		}
 	}
 	return nil

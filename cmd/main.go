@@ -200,7 +200,7 @@ func validateFlags(f *managerFlags) (parsedConfig, error) {
 	if err != nil {
 		return cfg, fmt.Errorf("invalid --quota-exceeded-policy %q: %w", f.quotaExceededPolicyRaw, err)
 	}
-	if math.IsNaN(f.kubeAPIQPS) || math.IsInf(f.kubeAPIQPS, 0) || f.kubeAPIQPS <= 0 {
+	if math.IsNaN(f.kubeAPIQPS) || math.IsInf(f.kubeAPIQPS, 0) || f.kubeAPIQPS <= 0 || f.kubeAPIQPS > math.MaxFloat32 {
 		return cfg, fmt.Errorf("invalid --kube-api-qps %v: must be positive and finite", f.kubeAPIQPS)
 	}
 	if f.kubeAPIBurst <= 0 {

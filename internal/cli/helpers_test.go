@@ -504,6 +504,27 @@ func (fc *fakeClient) PatchTrashedVolume(_ context.Context, ns, name string, pat
 	return updated.DeepCopy(), nil
 }
 
+func (fc *fakeClient) DeleteTrashedVolume(_ context.Context, ns, name string, opts metav1.DeleteOptions) error {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	key := types.NamespacedName{Namespace: ns, Name: name}
+	tv, ok := fc.tvs[key]
+	if !ok {
+		return apierrors.NewNotFound(schema.GroupResource{Group: voltrashv1alpha1.GroupVersion.Group, Resource: trashedVolumesRes}, name)
+	}
+	if opts.Preconditions != nil {
+		if opts.Preconditions.UID != nil && tv.UID != *opts.Preconditions.UID {
+			return apierrors.NewConflict(schema.GroupResource{Group: voltrashv1alpha1.GroupVersion.Group, Resource: trashedVolumesRes}, name, errors.New("uid precondition failed"))
+		}
+		if opts.Preconditions.ResourceVersion != nil && tv.ResourceVersion != *opts.Preconditions.ResourceVersion {
+			return apierrors.NewConflict(schema.GroupResource{Group: voltrashv1alpha1.GroupVersion.Group, Resource: trashedVolumesRes}, name, errors.New("resourceVersion precondition failed"))
+		}
+	}
+	delete(fc.tvs, key)
+	fc.broadcastLocked(fc.tvWatch, watch.Deleted, ns, name, tv)
+	return nil
+}
+
 func (fc *fakeClient) WatchTrashedVolumes(_ context.Context, ns string, opts metav1.ListOptions) (watch.Interface, error) {
 	if fc.hooks.disableW {
 		return nil, errors.New("watch disabled")

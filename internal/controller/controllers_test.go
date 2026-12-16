@@ -1488,4 +1488,56 @@ func TestEnvPurgeExtendAndFeatures(t *testing.T) {
 			return nil
 		})
 	})
+
+	t.Run("enforces RFC3339 timestamp comparison and UTF-8 byte limits in CRD CEL", func(t *testing.T) {
+		baseTime := time.Date(2026, 12, 12, 20, 0, 0, 0, time.UTC)
+		tv := &voltrashv1alpha1.TrashedVolume{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cel-tz-utf8-test",
+				Namespace: "ns-plain",
+			},
+			Spec: voltrashv1alpha1.TrashedVolumeSpec{
+				ClaimName:   "cel-claim",
+				VolumeName:  "pv-cel-nonexistent",
+				Capacity:    resource.MustParse("1Gi"),
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				TrashedAt:   metav1.NewTime(baseTime.Add(-time.Hour)),
+				ExpireAt:    metav1.NewTime(baseTime), // 2026-12-12T20:00:00Z
+			},
+		}
+		if err := k8sClient.Create(suiteCtx, tv); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = k8sClient.Delete(suiteCtx, tv) }()
+
+		// 1. Positive timezone offset representing an EARLIER instant (22:00+08:00 == 14:00Z < 20:00Z)
+		// is lexicographically greater ("22" > "20") as string, so only timestamp() rejects it.
+		if err := k8sClient.Patch(suiteCtx, tv, client.RawPatch(types.MergePatchType,
+			[]byte(`{"spec":{"extendUntil":"2026-12-12T22:00:00+08:00"}}`))); err == nil {
+			t.Fatal("expected CEL timestamp() to reject earlier instant with positive timezone offset")
+		}
+
+		// 2. Negative timezone offset representing a LATER instant (17:00-05:00 == 22:00Z > 20:00Z)
+		// is lexicographically smaller ("17" < "20") as string, so only timestamp() accepts it.
+		if err := k8sClient.Patch(suiteCtx, tv, client.RawPatch(types.MergePatchType,
+			[]byte(`{"spec":{"extendUntil":"2026-12-12T17:00:00-05:00"}}`))); err != nil {
+			t.Fatalf("expected CEL timestamp() to accept later instant with negative timezone offset, got %v", err)
+		}
+
+		// 3. 400 CJK characters == 400 runes (<= 1024) but 1200 UTF-8 bytes: both CEL and Go must accept,
+		// while >1024 CJK characters must be rejected at admission by CEL.
+		cjk400 := strings.Repeat("卷", 400)
+		if err := k8sClient.Patch(suiteCtx, tv, client.RawPatch(types.MergePatchType,
+			[]byte(fmt.Sprintf(`{"spec":{"restoreAnnotations":{"example.com/note":%q}}}`, cjk400)))); err != nil {
+			t.Fatalf("expected CEL to accept 400-rune CJK restoreAnnotations value, got %v", err)
+		}
+		if err := trash.ValidateRestoreAnnotations(map[string]string{"example.com/note": cjk400}); err != nil {
+			t.Fatalf("expected Go ValidateRestoreAnnotations to match CEL on 400-rune CJK value, got %v", err)
+		}
+		cjk1025 := strings.Repeat("卷", 1025)
+		if err := k8sClient.Patch(suiteCtx, tv, client.RawPatch(types.MergePatchType,
+			[]byte(fmt.Sprintf(`{"spec":{"restoreAnnotations":{"example.com/note":%q}}}`, cjk1025)))); err == nil {
+			t.Fatal("expected CEL size() to reject 1025-rune CJK restoreAnnotations value")
+		}
+	})
 }

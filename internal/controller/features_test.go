@@ -1107,3 +1107,210 @@ func TestEffectiveMaxRetentionDefaultsWhenDefaultRetentionUnset(t *testing.T) {
 		t.Fatalf("DefaultRetention=24h, MaxRetention=72h => %v, want 72h", got)
 	}
 }
+
+type staleNamespaceAndSkipPVCClient struct {
+	client.Client
+	hideNS      string
+	filterPVCSk bool
+}
+
+func (c *staleNamespaceAndSkipPVCClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if c.hideNS != "" && key.Namespace == "" && key.Name == c.hideNS {
+		switch obj.(type) {
+		case *corev1.Namespace, *metav1.PartialObjectMetadata:
+			return apierrors.NewNotFound(schema.GroupResource{Resource: "namespaces"}, key.Name)
+		}
+	}
+	if c.filterPVCSk {
+		if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+			live := &corev1.PersistentVolumeClaim{}
+			if err := c.Client.Get(ctx, key, live, opts...); err != nil {
+				return err
+			}
+			if !trash.IsSkipped(live.Labels) {
+				return apierrors.NewNotFound(schema.GroupResource{Resource: "persistentvolumeclaims"}, key.Name)
+			}
+		}
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestProtectReconcilerNamespaceLagAndSkipRaces(t *testing.T) {
+	ctx := context.Background()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-fast", UID: "uid-ns-fast"}}
+
+	t.Run("protects PV when Namespace informer lags behind PV informer", func(t *testing.T) {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "c-fast", Namespace: "ns-fast", UID: "uid-c-fast"},
+			Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-fast"},
+		}
+		pv := newBoundPV("pv-fast", "ns-fast", "c-fast", "standard", false)
+		live := newSecurityClient(t, ns, pvc, pv)
+		cached := &staleNamespaceAndSkipPVCClient{Client: live, hideNS: "ns-fast", filterPVCSk: true}
+
+		r := &ProtectReconciler{Client: cached, APIReader: live}
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-fast"}}); err != nil {
+			t.Fatal(err)
+		}
+		got := &corev1.PersistentVolume{}
+		if err := live.Get(ctx, types.NamespacedName{Name: "pv-fast"}, got); err != nil {
+			t.Fatal(err)
+		}
+		if !trash.IsManaged(got.Labels) || got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+			t.Fatalf("expected pv-fast protected via APIReader fallback, got labels=%v policy=%s", got.Labels, got.Spec.PersistentVolumeReclaimPolicy)
+		}
+	})
+
+	t.Run("unmanages PV on rapid skip-unskip-skip toggle with pendingSkipVerify", func(t *testing.T) {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "c-toggle",
+				Namespace: "ns-fast",
+				UID:       "uid-c-toggle",
+				Labels:    map[string]string{trash.LabelTrash: trash.ValueSkip},
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-toggle"},
+		}
+		pv := newBoundPV("pv-toggle", "ns-fast", "c-toggle", "standard", true)
+		pv.Spec.ClaimRef.UID = pvc.UID
+		live := newSecurityClient(t, ns, pvc, pv)
+		cached := &staleNamespaceAndSkipPVCClient{Client: live, filterPVCSk: true}
+
+		r := &ProtectReconciler{Client: cached, APIReader: live}
+		r.enqueueSkipVerify("pv-toggle", pendingSkipVerify{
+			namespace: "ns-fast",
+			claimName: "c-toggle",
+			claimUID:  pvc.UID,
+		})
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-toggle"}}); err != nil {
+			t.Fatal(err)
+		}
+		got := &corev1.PersistentVolume{}
+		if err := live.Get(ctx, types.NamespacedName{Name: "pv-toggle"}, got); err != nil {
+			t.Fatal(err)
+		}
+		if trash.IsManaged(got.Labels) || got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+			t.Fatalf("expected pv-toggle unmanaged after re-adding trash=skip, got labels=%v policy=%s", got.Labels, got.Spec.PersistentVolumeReclaimPolicy)
+		}
+	})
+
+	t.Run("does not protect PV whose claim was already hard-deleted before first reconcile", func(t *testing.T) {
+		pv := newBoundPV("pv-hard-del", "ns-fast", "c-gone", "standard", false)
+		live := newSecurityClient(t, ns, pv)
+		cached := &staleNamespaceAndSkipPVCClient{Client: live, filterPVCSk: true}
+
+		r := &ProtectReconciler{Client: cached, APIReader: live}
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-hard-del"}}); err != nil {
+			t.Fatal(err)
+		}
+		got := &corev1.PersistentVolume{}
+		if err := live.Get(ctx, types.NamespacedName{Name: "pv-hard-del"}, got); err != nil {
+			t.Fatal(err)
+		}
+		if trash.IsManaged(got.Labels) || got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+			t.Fatalf("expected pv-hard-del left unmanaged when claim is already gone, got labels=%v policy=%s", got.Labels, got.Spec.PersistentVolumeReclaimPolicy)
+		}
+	})
+}
+
+func TestQuotaTrackerRVOrderingBoundExclusionAndSelfHeal(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	var qt namespaceQuotaTracker
+
+	// Worker intakes pv-1 at RV=10, then reclaims pv-1 at RV=11.
+	qt.recordTrashed("pv-1", "ns-q", 1024, "10", now)
+	qt.recordRemoved("pv-1", "11", false)
+
+	// Stale buffered informer event at RV=10 must NOT resurrect pv-1.
+	stalePV := newTrashedPV("pv-1", "ns-q", "uid-q", "c1", "u1", "tv1", "tvu1")
+	stalePV.ResourceVersion = "10"
+	qt.observePV(stalePV)
+	if cnt, bytes := qt.usageExcluding("ns-q", ""); cnt != 0 || bytes != 0 {
+		t.Fatalf("stale RV=10 informer event resurrected reclaimed PV: cnt=%d bytes=%d", cnt, bytes)
+	}
+
+	// Informer event at RV=11 (untrashed) clears tombstone cleanly.
+	untrashedPV := stalePV.DeepCopy()
+	untrashedPV.ResourceVersion = "11"
+	untrashedPV.Labels = nil
+	qt.observePV(untrashedPV)
+	if len(qt.byPV) != 0 {
+		t.Fatalf("expected tombstone cleaned up after informer caught up, got %v", qt.byPV)
+	}
+
+	// VolumeBound trashed PV (mid-finishRestore) must be excluded from quota tracker and index.
+	boundTrashed := newTrashedPV("pv-bound", "ns-q", "uid-q", "c2", "u2", "tv2", "tvu2")
+	boundTrashed.Status.Phase = corev1.VolumeBound
+	qt.observePV(boundTrashed)
+	if cnt, _ := qt.usageExcluding("ns-q", ""); cnt != 0 {
+		t.Fatalf("VolumeBound PV should not count against trashed quota, got cnt=%d", cnt)
+	}
+	if keys := IndexPVByTrashedNamespaceFunc(boundTrashed); len(keys) != 0 {
+		t.Fatalf("IndexPVByTrashedNamespaceFunc should exclude VolumeBound PV, got %v", keys)
+	}
+
+	// Non-recent phantom entry self-heals instead of reporting in-flight lag forever.
+	qt.recordTrashed("pv-phantom", "ns-q", 2048, "20", now.Add(-10*time.Second))
+	cnt, bytes, lag := qt.reconcileNamespaceWithIndexed("ns-q", "", map[string]struct{}{}, now)
+	if lag || cnt != 0 || bytes != 0 {
+		t.Fatalf("expected stale phantom entry pruned (cnt=0 bytes=0 lag=false), got cnt=%d bytes=%d lag=%v", cnt, bytes, lag)
+	}
+}
+
+func TestPurgeRecoveryUnderPauseExpiryAndFinishRestoreCacheLag(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-p", UID: "uid-ns-p"}}
+
+	t.Run("completes interrupted purge even when PauseExpiry is enabled", func(t *testing.T) {
+		pv := newTrashedPV("pv-purging", "ns-p", "uid-ns-p", "c1", "u1", "tv-gone", "tv-uid-1")
+		pv.Annotations[trash.AnnotationPurging] = trash.ValueTrue
+		pv.Annotations[trash.AnnotationExpireAt] = trash.FormatTime(now)
+
+		c := newSecurityClient(t, ns, pv)
+		r := &TrashReconciler{
+			Client:      c,
+			AllowPurge:  true,
+			PauseExpiry: true,
+			Now:         func() time.Time { return now },
+		}
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-purging"}}); err != nil {
+			t.Fatal(err)
+		}
+		got := &corev1.PersistentVolume{}
+		if err := c.Get(ctx, types.NamespacedName{Name: "pv-purging"}, got); err != nil {
+			t.Fatal(err)
+		}
+		if trash.IsManaged(got.Labels) || trash.IsTrashed(got.Labels) || got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+			t.Fatalf("expected pv-purging reclaimed despite PauseExpiry=true, got labels=%v policy=%s", got.Labels, got.Spec.PersistentVolumeReclaimPolicy)
+		}
+		if got.Annotations[trash.AnnotationPurging] != "" {
+			t.Fatalf("expected purging annotation cleared, got %v", got.Annotations)
+		}
+	})
+
+	t.Run("finishRestore deletes TrashedVolume via APIReader when TV cache lags", func(t *testing.T) {
+		tvName := trash.TrashedVolumeName("c-rest", "u-rest")
+		pv := newTrashedPV("pv-rest-bound", "ns-p", "uid-ns-p", "c-rest", "u-rest", tvName, "tv-uid-rest")
+		pv.Status.Phase = corev1.VolumeBound
+		tv := &voltrashv1alpha1.TrashedVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: tvName, Namespace: "ns-p", UID: "tv-uid-rest"},
+			Spec: voltrashv1alpha1.TrashedVolumeSpec{
+				ClaimName: "c-rest", VolumeName: "pv-rest-bound", Capacity: resource.MustParse("10Gi"),
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				TrashedAt:   metav1.NewTime(now.Add(-time.Hour)), ExpireAt: metav1.NewTime(now.Add(time.Hour)),
+				Restore: true,
+			},
+		}
+		live := newSecurityClient(t, ns, pv, tv)
+		cached := &staleTVClient{Client: live, hiddenTV: types.NamespacedName{Namespace: "ns-p", Name: tvName}}
+		r := &TrashReconciler{Client: cached, APIReader: live, Now: func() time.Time { return now }}
+
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-rest-bound"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := live.Get(ctx, types.NamespacedName{Namespace: "ns-p", Name: tvName}, &voltrashv1alpha1.TrashedVolume{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected TrashedVolume deleted via APIReader fallback, got err=%v", err)
+		}
+	})
+}

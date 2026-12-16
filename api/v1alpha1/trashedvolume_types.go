@@ -35,7 +35,7 @@ import (
 // +kubebuilder:validation:XValidation:rule="!(has(oldSelf.restore) && oldSelf.restore) || (has(self.restore) && self.restore)",message="restore cannot be cleared once set"
 // +kubebuilder:validation:XValidation:rule="!(has(oldSelf.purge) && oldSelf.purge) || (has(self.purge) && self.purge)",message="purge cannot be cleared once set"
 // +kubebuilder:validation:XValidation:rule="!(has(self.restore) && self.restore && has(self.purge) && self.purge)",message="restore and purge are mutually exclusive"
-// +kubebuilder:validation:XValidation:rule="!has(self.extendUntil) || self.extendUntil > self.expireAt",message="extendUntil must be after initial expireAt"
+// +kubebuilder:validation:XValidation:rule="!has(self.extendUntil) || timestamp(self.extendUntil) > timestamp(self.expireAt)",message="extendUntil must be after initial expireAt"
 type TrashedVolumeSpec struct {
 	// ClaimName is the original PersistentVolumeClaim name.
 	// +kubebuilder:validation:MinLength=1

@@ -264,4 +264,30 @@ func TestRestoreWait(t *testing.T) {
 			t.Fatalf("restore retry --as --wait error = %v", err)
 		}
 	})
+
+	t.Run("wait-with-as-waits-for-observedGeneration-past-stale-restore-invalid", func(t *testing.T) {
+		tv := makeTV("demo", "data-0-1", "data-0", "pv-1", "fast", "10Gi", "tv-uid-1",
+			fixedNow.Add(-1*time.Hour), fixedNow.Add(24*time.Hour), voltrashv1alpha1.TrashedVolumePhaseRestoreInvalid)
+		tv.Spec.Restore = true
+		tv.Status.RestoreClaimName = "data-0"
+		tv.Status.Message = "stale invalid error"
+		h := newTestHarness(t, "demo", fakeHooks{}, tv)
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			time.Sleep(12 * time.Millisecond)
+			_, _ = h.c.CreatePVC(context.Background(), "demo", &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "demo", Name: "data-0-fixed"},
+				Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-1"},
+				Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+			})
+			h.c.deleteTV("demo", "data-0-1")
+		})
+
+		err := h.app.Run(context.Background(), []string{"restore", "data-0-1", "--as", "data-0-fixed", "--wait", "--timeout", "2s"})
+		wg.Wait()
+		if err != nil {
+			t.Fatalf("restore retry --as from RestoreInvalid error = %v", err)
+		}
+	})
 }

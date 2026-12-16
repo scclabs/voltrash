@@ -265,7 +265,7 @@ func keepPVAnnotations(in map[string]string, bound bool) map[string]string {
 		nsUID := in[trash.AnnotationNamespaceUID]
 		// Bound PVs transiently carrying trash markers (right before finishRestore)
 		// still need trashed-volume annotations to delete the owning TrashedVolume.
-		if in[trash.AnnotationTrashedVolume] == "" && in[trash.AnnotationTrashedVolumeUID] == "" {
+		if in[trash.AnnotationTrashedVolume] == "" && in[trash.AnnotationTrashedVolumeUID] == "" && in[trash.AnnotationPurging] == "" {
 			return defaultBoundAnnInterner.get(origPolicy, nsUID)
 		}
 	}
@@ -278,6 +278,7 @@ func keepPVAnnotations(in map[string]string, bound bool) map[string]string {
 		trash.AnnotationTrashedVolume,
 		trash.AnnotationTrashedVolumeUID,
 		trash.AnnotationClaimUID,
+		trash.AnnotationPurging,
 	} {
 		if v := in[k]; v != "" {
 			if out == nil {
@@ -550,10 +551,10 @@ func IndexPVByStorageClassFunc(o client.Object) []string {
 	return []string{pv.Spec.StorageClassName}
 }
 
-// IndexPVByTrashedNamespaceFunc indexes managed trashed PVs by claim namespace.
+// IndexPVByTrashedNamespaceFunc indexes managed non-Bound trashed PVs by claim namespace.
 func IndexPVByTrashedNamespaceFunc(o client.Object) []string {
 	pv, ok := o.(*corev1.PersistentVolume)
-	if !ok || !pv.DeletionTimestamp.IsZero() || !trash.IsManaged(pv.Labels) || !trash.IsTrashed(pv.Labels) {
+	if !ok || !pv.DeletionTimestamp.IsZero() || pv.Status.Phase == corev1.VolumeBound || !trash.IsManaged(pv.Labels) || !trash.IsTrashed(pv.Labels) {
 		return nil
 	}
 	if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Namespace == "" {

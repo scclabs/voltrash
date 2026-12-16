@@ -175,6 +175,7 @@ type nsSCKey struct {
 type trashedPVState struct {
 	namespace    string
 	storageClass string
+	tvName       string
 	nsUID        types.UID
 	tvUID        types.UID
 	phase        corev1.PersistentVolumePhase
@@ -189,11 +190,6 @@ type tvState struct {
 	volumeName string
 	phase      string
 	active     bool
-}
-
-type liveTVEntry struct {
-	count      int
-	volumeName string
 }
 
 // scExpiryIndex tracks trashed PV expiration timestamps per StorageClass in
@@ -335,11 +331,10 @@ type Collector struct {
 
 	// Reverse indexes so Namespace/TrashedVolume changes only re-evaluate affected PVs.
 	trashedByNS    map[string]map[string]struct{}
-	trashedByTVUID map[types.UID]map[string]struct{}
+	trashedByTVKey map[types.NamespacedName]map[string]struct{}
 
 	liveNS     map[string]types.UID
 	tvs        map[types.NamespacedName]tvState
-	liveTVUIDs map[types.UID]liveTVEntry
 	phaseCount map[string]int64
 }
 
@@ -358,10 +353,9 @@ func NewCollector(elected <-chan struct{}, opts ...CollectorOption) *Collector {
 		orphanBytes:    make(map[string]int64),
 		expiryBySC:     make(map[string]*scExpiryIndex),
 		trashedByNS:    make(map[string]map[string]struct{}),
-		trashedByTVUID: make(map[types.UID]map[string]struct{}),
+		trashedByTVKey: make(map[types.NamespacedName]map[string]struct{}),
 		liveNS:         make(map[string]types.UID),
 		tvs:            make(map[types.NamespacedName]tvState),
-		liveTVUIDs:     make(map[types.UID]liveTVEntry),
 		phaseCount:     make(map[string]int64),
 	}
 	for _, opt := range opts {
@@ -486,16 +480,13 @@ func (c *Collector) ObservePV(obj any) {
 	if hasExpire {
 		expireUnix = expireAt.Unix()
 	}
-	phase := pv.Status.Phase
-	if phase == "" {
-		phase = corev1.VolumeReleased
-	}
 	next := trashedPVState{
 		namespace:    ns,
 		storageClass: sc,
+		tvName:       pv.Annotations[trash.AnnotationTrashedVolume],
 		nsUID:        types.UID(pv.Annotations[trash.AnnotationNamespaceUID]),
 		tvUID:        types.UID(pv.Annotations[trash.AnnotationTrashedVolumeUID]),
-		phase:        phase,
+		phase:        pv.Status.Phase,
 		bytes:        trash.PVStorageBytes(pv),
 		expireUnix:   expireUnix,
 		hasExpire:    hasExpire,
@@ -548,8 +539,8 @@ func (c *Collector) addTrashedPVLocked(name string, st trashedPVState) {
 		idx.add(st.expireUnix)
 	}
 	addReverseIndex(c.trashedByNS, st.namespace, name)
-	if st.tvUID != "" && st.tvUID != trash.AbandonedUID {
-		addReverseIndex(c.trashedByTVUID, st.tvUID, name)
+	if st.namespace != "" && st.tvName != "" {
+		addReverseIndex(c.trashedByTVKey, types.NamespacedName{Namespace: st.namespace, Name: st.tvName}, name)
 	}
 }
 
@@ -580,8 +571,8 @@ func (c *Collector) removeTrashedPVLocked(name string) {
 		}
 	}
 	removeReverseIndex(c.trashedByNS, prev.namespace, name)
-	if prev.tvUID != "" && prev.tvUID != trash.AbandonedUID {
-		removeReverseIndex(c.trashedByTVUID, prev.tvUID, name)
+	if prev.namespace != "" && prev.tvName != "" {
+		removeReverseIndex(c.trashedByTVKey, types.NamespacedName{Namespace: prev.namespace, Name: prev.tvName}, name)
 	}
 }
 
@@ -596,30 +587,39 @@ func (c *Collector) decrementOrphanLocked(sc string, bytes int64) {
 }
 
 func (c *Collector) evalOrphanLocked(pvName string, st trashedPVState) bool {
-	if st.phase != corev1.VolumeReleased {
-		return false
+	var liveNSUID types.UID
+	nsExists := false
+	if st.namespace != "" {
+		liveNSUID, nsExists = c.liveNS[st.namespace]
 	}
-	if st.namespace == "" {
-		return true
+	var liveTVUID types.UID
+	var tvVolumeName string
+	tvExists := false
+	tvDeleting := false
+	if st.namespace != "" && st.tvName != "" {
+		if tv, ok := c.tvs[types.NamespacedName{Namespace: st.namespace, Name: st.tvName}]; ok {
+			tvExists = true
+			liveTVUID = tv.uid
+			tvVolumeName = tv.volumeName
+			tvDeleting = !tv.active
+		}
 	}
-	liveNSUID, nsExists := c.liveNS[st.namespace]
-	if !nsExists {
-		return true
-	}
-	if st.nsUID == "" || liveNSUID != st.nsUID {
-		return true
-	}
-	if st.tvUID == "" || st.tvUID == trash.AbandonedUID {
-		return true
-	}
-	tvEntry, tvExists := c.liveTVUIDs[st.tvUID]
-	if !tvExists || tvEntry.count == 0 {
-		return true
-	}
-	if tvEntry.volumeName != "" && tvEntry.volumeName != pvName {
-		return true
-	}
-	return false
+	_, isOrphan := trash.ClassifyOrphanFields(
+		pvName,
+		st.phase,
+		true,
+		true,
+		st.nsUID,
+		st.tvUID,
+		liveNSUID,
+		nsExists,
+		false,
+		liveTVUID,
+		tvExists,
+		tvDeleting,
+		tvVolumeName,
+	)
+	return isOrphan
 }
 
 func (c *Collector) refreshOrphansLocked(pvNames map[string]struct{}) {
@@ -707,30 +707,19 @@ func (c *Collector) ObserveTrashedVolume(obj any) {
 	}
 
 	c.mu.Lock()
-	var prevUID types.UID
-	var prevActive bool
-	if prev, exists := c.tvs[key]; exists {
+	var prev tvState
+	var hadPrev bool
+	if prev, hadPrev = c.tvs[key]; hadPrev {
 		if prev == next {
 			c.mu.Unlock()
 			return
 		}
-		prevUID = prev.uid
-		prevActive = prev.active
-		c.removeTVStateLocked(prev)
+		decrementInt64(c.phaseCount, prev.phase)
 	}
 	c.tvs[key] = next
 	c.phaseCount[next.phase]++
-	if next.active {
-		entry := c.liveTVUIDs[next.uid]
-		entry.count++
-		entry.volumeName = next.volumeName
-		c.liveTVUIDs[next.uid] = entry
-	}
-	if prevActive && prevUID != next.uid {
-		c.refreshOrphansLocked(c.trashedByTVUID[prevUID])
-	}
-	if next.uid != "" && (prevActive != next.active || prevUID != next.uid) {
-		c.refreshOrphansLocked(c.trashedByTVUID[next.uid])
+	if !hadPrev || prev.active != next.active || prev.uid != next.uid || prev.volumeName != next.volumeName {
+		c.refreshOrphansLocked(c.trashedByTVKey[key])
 	}
 	c.mu.Unlock()
 }
@@ -745,25 +734,12 @@ func (c *Collector) DeleteTrashedVolume(obj any) {
 	c.mu.Lock()
 	if prev, exists := c.tvs[key]; exists {
 		delete(c.tvs, key)
-		c.removeTVStateLocked(prev)
+		decrementInt64(c.phaseCount, prev.phase)
 		if prev.active {
-			c.refreshOrphansLocked(c.trashedByTVUID[prev.uid])
+			c.refreshOrphansLocked(c.trashedByTVKey[key])
 		}
 	}
 	c.mu.Unlock()
-}
-
-func (c *Collector) removeTVStateLocked(st tvState) {
-	decrementInt64(c.phaseCount, st.phase)
-	if st.active {
-		entry := c.liveTVUIDs[st.uid]
-		if entry.count <= 1 {
-			delete(c.liveTVUIDs, st.uid)
-		} else {
-			entry.count--
-			c.liveTVUIDs[st.uid] = entry
-		}
-	}
 }
 
 func decrementInt64[K comparable](m map[K]int64, key K) {

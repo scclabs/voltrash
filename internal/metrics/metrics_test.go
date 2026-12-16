@@ -93,6 +93,7 @@ func TestCollectorExportsAccurateGaugesAndOrphans(t *testing.T) {
 			},
 			Annotations: map[string]string{
 				trash.AnnotationNamespaceUID:     "uid-ns-a",
+				trash.AnnotationTrashedVolume:    "data-0-11111111",
 				trash.AnnotationTrashedVolumeUID: "uid-tv-1",
 			},
 		},
@@ -452,6 +453,75 @@ func TestRecordOperationIncrementsCounter(t *testing.T) {
 	}
 }
 
+func TestCollectorOrphanParityWithClassifyOrphan(t *testing.T) {
+	col := NewCollector(nil)
+	col.ObserveNamespace(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", UID: "uid-a"}})
+	col.ObserveNamespace(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-b", UID: "uid-b"}})
+
+	// 1. TrashedVolume exists in ns-b with matching UID, while PV belongs to ns-a -> must be orphan.
+	col.ObserveTrashedVolume(&voltrashv1alpha1.TrashedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "tv-a", Namespace: "ns-b", UID: "uid-tv-a"},
+		Spec:       voltrashv1alpha1.TrashedVolumeSpec{VolumeName: "pv-cross-ns"},
+	})
+	col.ObservePV(&corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "pv-cross-ns",
+			Labels: map[string]string{trash.LabelManaged: trash.ValueTrue, trash.LabelTrash: trash.ValueTrue},
+			Annotations: map[string]string{
+				trash.AnnotationNamespaceUID:     "uid-a",
+				trash.AnnotationTrashedVolume:    "tv-a",
+				trash.AnnotationTrashedVolumeUID: "uid-tv-a",
+			},
+		},
+		Spec: corev1.PersistentVolumeSpec{
+			StorageClassName: "fast",
+			Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+			ClaimRef:         &corev1.ObjectReference{Namespace: "ns-a", Name: "c1"},
+		},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
+	})
+
+	// 2. PV missing voltrash.scclabs.dev/trashed-volume name -> must be orphan even if UID matches a TV in ns-a.
+	col.ObserveTrashedVolume(&voltrashv1alpha1.TrashedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "tv-no-name", Namespace: "ns-a", UID: "uid-tv-noname"},
+		Spec:       voltrashv1alpha1.TrashedVolumeSpec{VolumeName: "pv-no-tvname"},
+	})
+	col.ObservePV(&corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "pv-no-tvname",
+			Labels: map[string]string{trash.LabelManaged: trash.ValueTrue, trash.LabelTrash: trash.ValueTrue},
+			Annotations: map[string]string{
+				trash.AnnotationNamespaceUID:     "uid-a",
+				trash.AnnotationTrashedVolumeUID: "uid-tv-noname",
+			},
+		},
+		Spec: corev1.PersistentVolumeSpec{
+			StorageClassName: "fast",
+			Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+			ClaimRef:         &corev1.ObjectReference{Namespace: "ns-a", Name: "c2"},
+		},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
+	})
+
+	// 3. PV with empty Status.Phase (not VolumeReleased) -> must NOT count as orphan.
+	col.ObservePV(&corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "pv-empty-phase",
+			Labels: map[string]string{trash.LabelManaged: trash.ValueTrue, trash.LabelTrash: trash.ValueTrue},
+		},
+		Spec: corev1.PersistentVolumeSpec{
+			StorageClassName: "fast",
+			Capacity:         corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+		},
+	})
+
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(col)
+	if got := mustSingleMetricValue(t, reg, "voltrash_orphan_trashed_volumes", "fast"); got != 2 {
+		t.Fatalf("voltrash_orphan_trashed_volumes{fast} = %v, want 2", got)
+	}
+}
+
 func BenchmarkCollector(b *testing.B) {
 	baseNow := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	for _, n := range []int{100, 10000, 100000} {
@@ -486,6 +556,7 @@ func BenchmarkCollector(b *testing.B) {
 						},
 						Annotations: map[string]string{
 							trash.AnnotationNamespaceUID:     "ns-uid-1",
+							trash.AnnotationTrashedVolume:    fmt.Sprintf("tv-%06d", i),
 							trash.AnnotationTrashedVolumeUID: string(tvUID),
 							trash.AnnotationExpireAt:         expStr,
 						},

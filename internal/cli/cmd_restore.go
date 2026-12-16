@@ -112,7 +112,7 @@ func (a *App) runRestore(ctx context.Context, opts GlobalOptions, args []string)
 		return err
 	}
 
-	metadataEdited := len(restoreLabels) > 0 || len(restoreAnnotations) > 0
+	specEdited := patched.Generation > tv.Generation || asName != "" || len(restoreLabels) > 0 || len(restoreAnnotations) > 0
 	skipStaleConflictRV := ""
 	if tv.Spec.Restore && asName == "" && patched.Generation == tv.Generation &&
 		tv.Status.Phase == voltrashv1alpha1.TrashedVolumePhaseRestoreConflict {
@@ -122,7 +122,7 @@ func (a *App) runRestore(ctx context.Context, opts GlobalOptions, args []string)
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := a.waitForRestore(waitCtx, c, ns, tvName, targetClaim, asName, tv.Spec.VolumeName,
-		patched.Generation, metadataEdited, skipStaleConflictRV); err != nil {
+		patched.Generation, specEdited, skipStaleConflictRV); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(a.Out, "Restored trashedvolume %s/%s to pvc/%s (volume %s)\n", ns, tvName, targetClaim, tv.Spec.VolumeName)
@@ -185,14 +185,16 @@ func (a *App) waitForRestore(
 	c Client,
 	ns, tvName, targetClaim, explicitAs, expectedPV string,
 	patchedGen int64,
-	metadataEdited bool,
+	specEdited bool,
 	skipStaleConflictRV string,
 ) error {
 	tvFieldSel := fields.OneTermEqualSelector("metadata.name", tvName).String()
 	evalTV := func(curTV *voltrashv1alpha1.TrashedVolume) error {
 		// Unowned/forged TrashedVolumes freeze ObservedGeneration in RestoreInvalid
-		// (anti-amplification); fail fast unless the user is actively fixing metadata.
-		if !metadataEdited && curTV.Status.Phase == voltrashv1alpha1.TrashedVolumePhaseRestoreInvalid {
+		// (with empty Status.RestoreClaimName, anti-amplification); fail fast unless
+		// the user edited spec on an owned TrashedVolume whose ObservedGeneration will advance.
+		if (!specEdited || curTV.Status.RestoreClaimName == "") &&
+			curTV.Status.Phase == voltrashv1alpha1.TrashedVolumePhaseRestoreInvalid {
 			return fmt.Errorf("restore invalid for trashedvolume %s/%s: %s", ns, tvName, sanitizeTerminal(curTV.Status.Message))
 		}
 		if patchedGen > 0 && curTV.Status.ObservedGeneration < patchedGen {

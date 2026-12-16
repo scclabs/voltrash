@@ -225,7 +225,7 @@ spec:
             - message: restore and purge are mutually exclusive
               rule: '!(has(self.restore) && self.restore && has(self.purge) && self.purge)'
             - message: extendUntil must be after initial expireAt
-              rule: '!has(self.extendUntil) || self.extendUntil > self.expireAt'
+              rule: '!has(self.extendUntil) || timestamp(self.extendUntil) > timestamp(self.expireAt)'
           status:
             description: TrashedVolumeStatus reports the observed state of a TrashedVolume.
             properties:

@@ -63,9 +63,9 @@ status:
 | `restore` | bool | 单向（`false → true`） | 设为 `true` 触发恢复；一经设置不可回退，与 `purge` 互斥 |
 | `restoreClaimName` | string | 可变（≤253） | 改名恢复时的目标 PVC 名称；省略时沿用 `claimName` |
 | `restoreLabels` | map[string]string | 可变（≤32 项） | 恢复 PVC 时写入的自定义 labels；key 1..317 字符、value ≤ 63 字符；CRD CEL 拒绝 15 个系统保留前缀（`voltrash.scclabs.dev/`、`kubernetes.io/`、`k8s.io/`、`pv.kubernetes.io/`、`volume.kubernetes.io/`、`volume.beta.kubernetes.io/`、`beta.kubernetes.io/`、`alpha.kubernetes.io/`、`storage.k8s.io/`、`csi.storage.k8s.io/`、`snapshot.storage.kubernetes.io/`、`node.kubernetes.io/`、`topology.kubernetes.io/`、`security.kubernetes.io/`、`serviceaccount.kubernetes.io/`），控制器与 CLI 侧进一步通配拒绝全部 `*.voltrash.scclabs.dev/`、`*.k8s.io/`、`*.kubernetes.io/`（显式放行 `app.kubernetes.io/`）并执行标准 K8s 标签语法校验 |
-| `restoreAnnotations` | map[string]string | 可变（≤32 项） | 恢复 PVC 时写入的自定义 annotations；key 1..317 字符、value ≤ 1024 字符；采用与 `restoreLabels` 相同的保留前缀及注解键校验规则；控制器随后仍会无条件覆写 `voltrash.scclabs.dev/restored-from` |
+| `restoreAnnotations` | map[string]string | 可变（≤32 项） | 恢复 PVC 时写入的自定义 annotations；key 1..317 字符、value 为合法 UTF-8 且 ≤ 1024 字符（CRD CEL 与控制器/CLI 按 Unicode 码点数一致校验）；采用与 `restoreLabels` 相同的保留前缀及注解键校验规则；控制器随后仍会无条件覆写 `voltrash.scclabs.dev/restored-from` |
 | `purge` | bool | 单向（`false → true`） | 设为 `true` 触发立即清空回收（需全局 `--allow-purge=true` 且命名空间未通过 `allow-purge="false"` 禁用）；不可回退，与 `restore` 互斥 |
-| `extendUntil` | Time | 可变（须 `> spec.expireAt`） | 请求将过期时间延后至指定 RFC3339 时间；受 `max(--max-retention, --default-retention)` 上限约束，绝不缩短 PV 现有 `expire-at`（在 `PurgeDisabled` 阶段同样可延期） |
+| `extendUntil` | Time | 可变（须 `timestamp(extendUntil) > timestamp(spec.expireAt)`） | 请求将过期时间延后至指定 RFC3339 时间；受 `max(--max-retention, --default-retention)` 上限约束，绝不缩短 PV 现有 `expire-at`（在 `PurgeDisabled` 阶段同样可延期） |
 
 ### Status 字段与阶段说明
 
@@ -119,7 +119,7 @@ kubectl annotate ns <namespace> voltrash.scclabs.dev/max-trashed-bytes=200Gi
 
 | 子命令 | 说明 | 常用参数 |
 | --- | --- | --- |
-| `list`（别名 `ls`） | 分页列出 `TrashedVolume` 并显示人性化 `REMAINING`（如 `6d12h`、`45m`、`EXPIRED`、`RESTORING`、`PAUSED`；空结果提示写入 `stderr`）；加 `--orphans` 切换为集群管理员视角，并发分页列出无活跃合法视图的孤儿回收站 PV 及统一原因（`NamespaceMissing` / `NamespaceRecreated` / `ViewAbandoned` / `ViewMissing` / `ViewMismatch`；与 `--orphans` 同时传入 `--claim`/`--storage-class`/`--volume` 会被拒绝） | `-n`, `-A`, `-l`/`--selector`, `--claim`, `--storage-class`, `--volume`, `--chunk-size`（默认 `500`）, `-o table\|wide\|json\|yaml`, `--orphans` |
+| `list`（别名 `ls`） | 分页列出 `TrashedVolume` 并显示人性化 `REMAINING`（如 `6d12h`、`45m`、`EXPIRED`、`RESTORING`、`PAUSED`；空结果提示写入 `stderr`；`--claim`/`--storage-class`/`--volume` 对 ≤63 字符走服务端标签过滤、64..253 字符自动回退客户端 `spec` 精确匹配）；加 `--orphans` 切换为集群管理员视角，并发分页列出无活跃合法视图的孤儿回收站 PV 及统一原因（`NamespaceMissing` / `NamespaceRecreated` / `ViewAbandoned` / `ViewMissing` / `ViewMismatch`；与 `--orphans` 同时传入 `--claim`/`--storage-class`/`--volume` 会被拒绝） | `-n`, `-A`, `-l`/`--selector`, `--claim`, `--storage-class`, `--volume`, `--chunk-size`（默认 `500`）, `-o table\|wide\|json\|yaml`, `--orphans` |
 | `restore <name>` | 触发自助恢复，客户端提前校验保留前缀及合并后 `restoreLabels`/`restoreAnnotations` 上限，携带 `resourceVersion` + `uid` 乐观并发锁 Patch，并通过 Watch 等待 PVC 绑定（`RestoreConflict`/`RestoreInvalid` 或未创建 PVC 即删除时快速失败） | `-n`, `--as <new-pvc-name>`, `--label k=v`（可重复）, `--annotation k=v`（可重复）, `--wait`, `--timeout`（默认 `60s`） |
 | `extend <name>` | 按相对时长（至少 `1s`，支持 `7d`、`1d12h`、`48h`）或绝对 RFC3339 时间单调延长保留期（严格晚于 `max(status.expireAt, spec.expireAt)`，在 `PurgeDisabled` 阶段同样可用），通过 Watch 等待 `RetentionExtended` Condition | `-n`, `--by <duration>` 或 `--until <RFC3339>`（二选一）, `--wait`, `--timeout`（默认 `30s`） |
 | `purge [<name>]` | 立即清空单个或范围内全部回收站卷；交互确认展示前 20 项及总卷数/总容量汇总（未输入 `y`/`yes` 或标准输入为空/EOF 时自动中止）；`--all` 支持分页收集、并发 Patch（容忍并发 `NotFound`）及单条 Watch 等待 | `-n`, `--all`, `-A`（仅配 `--all`）, `-y`/`--yes`, `--wait`, `--timeout`（默认 `60s`）, `--chunk-size`（默认 `500`）, `--concurrency`（默认 `16`） |
@@ -162,6 +162,7 @@ kubectl voltrash recover-orphan pvc-8f9e1a2b-... --to-namespace demo-recovery --
 | PV Annotation | `voltrash.scclabs.dev/trashed-volume-uid` | 控制器创建的 `TrashedVolume` UID（或跳过/拦截时的哨兵 UID），防止删除重建或跨命名空间伪造恢复 |
 | PV Annotation | `voltrash.scclabs.dev/namespace-uid` | 托管时 PVC 所在命名空间的 UID；删后重建（UID 不同）时不创建 `TrashedVolume`，防止越权 |
 | PV Annotation | `voltrash.scclabs.dev/claim-uid` | 被删除 PVC 的 UID；恢复中途 `TrashedVolume` 消失时用于将 PV 退回 `Released` |
+| PV Annotation | `voltrash.scclabs.dev/purging` | 显式清空已通过策略校验的崩溃安全标记（确保 `--pause-expiry=true` 或删除视图后中断时仍能完成回收） |
 | PVC Annotation | `voltrash.scclabs.dev/restored-from` | 恢复重建出的 PVC 幂等标识（控制器自助恢复写入 `<TrashedVolume 名称>`；`kubectl voltrash recover-orphan` 写入 `<PV 名称>`） |
 
 ## 事件（Events）

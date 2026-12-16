@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -91,6 +92,7 @@ func TestValidateFlagsRejectsInvalidInputs(t *testing.T) {
 		{"fractional max-trashed-bytes", func(f *managerFlags) { f.maxTrashedBytesPerNSRaw = "500m" }},
 		{"invalid quota-exceeded-policy", func(f *managerFlags) { f.quotaExceededPolicyRaw = "reject" }},
 		{"invalid kube-api-qps", func(f *managerFlags) { f.kubeAPIQPS = 0 }},
+		{"overflow float32 kube-api-qps", func(f *managerFlags) { f.kubeAPIQPS = math.MaxFloat64 }},
 		{"invalid kube-api-burst", func(f *managerFlags) { f.kubeAPIBurst = 0 }},
 		{"invalid max-concurrent-reconciles", func(f *managerFlags) { f.maxConcurrentReconciles = 0 }},
 		{"empty metrics-cert-name when path set", func(f *managerFlags) { f.metricsCertPath = "/certs"; f.metricsCertName = "" }},

@@ -373,6 +373,16 @@ func TestIsReservedMetadataKeyAndValidateRestore(t *testing.T) {
 	if err := ValidateRestoreAnnotations(map[string]string{"example.com/note": "ok"}); err != nil {
 		t.Fatalf("ValidateRestoreAnnotations valid failed: %v", err)
 	}
+	// Multi-byte UTF-8 up to 1024 runes (matching CRD CEL size(self[k]) <= 1024) must succeed in Go too.
+	if err := ValidateRestoreAnnotations(map[string]string{"example.com/cjk": strings.Repeat("卷", MaxRestoreAnnotationValueLen)}); err != nil {
+		t.Fatalf("ValidateRestoreAnnotations 1024 CJK runes failed: %v", err)
+	}
+	if err := ValidateRestoreAnnotations(map[string]string{"example.com/cjk-big": strings.Repeat("卷", MaxRestoreAnnotationValueLen+1)}); err == nil {
+		t.Fatal("expected error for >1024 CJK runes")
+	}
+	if err := ValidateRestoreAnnotations(map[string]string{"example.com/bad-utf8": string([]byte{0xff, 0xfe})}); err == nil {
+		t.Fatal("expected error for invalid UTF-8 annotation value")
+	}
 	if err := ValidateRestoreAnnotations(map[string]string{"beta.kubernetes.io/x": "1"}); err == nil {
 		t.Fatal("expected error for reserved annotation prefix")
 	}
