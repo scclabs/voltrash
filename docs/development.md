@@ -21,6 +21,9 @@ charts/voltrash/               Helm Chart（含 crds/、values.schema.json、安
 make verify-generated   # 重新生成 CRD/RBAC/DeepCopy、校验 Helm/Kustomize RBAC 一致性并确认无未提交漂移
 make verify-rbac-parity # 校验 Helm ClusterRole 与 config/rbac/role.yaml 基础规则一致
 make test               # 使用 -race 运行全部单元测试与 envtest 集成测试（按需下载 envtest 二进制）
+make test-e2e-process   # 运行真实 manager/CLI 二进制进程级、故障注入、重启与选举切换 E2E 测试
+make test-e2e-cluster   # 基于当前 kubeconfig（可用 E2E_KUBE_CONTEXT / E2E_STORAGE_CLASS 指定）运行真实集群全链路 E2E 测试
+make test-e2e           # 运行完整自动化 E2E 测试套件（进程故障注入 + 真实集群）
 make lint-config        # 校验 .golangci.yml 配置合法性
 make lint               # 运行 golangci-lint
 make helm-lint          # 校验 Helm Chart 与 values.schema.json

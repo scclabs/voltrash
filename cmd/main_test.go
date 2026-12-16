@@ -52,6 +52,7 @@ func TestValidateFlagsValidConfiguration(t *testing.T) {
 	f.maxTrashedBytesPerNSRaw = "500Gi"
 	f.quotaExceededPolicyRaw = trash.QuotaPolicyEvictOldest
 	f.expiringSoonThresholdRaw = "1d12h"
+	f.leaderElectionNamespace = "voltrash-system"
 
 	cfg, err := validateFlags(&f)
 	if err != nil {
@@ -76,6 +77,9 @@ func TestValidateFlagsValidConfiguration(t *testing.T) {
 	if cfg.quotaExceededPolicy != trash.QuotaPolicyEvictOldest {
 		t.Fatalf("quotaExceededPolicy = %q, want %q", cfg.quotaExceededPolicy, trash.QuotaPolicyEvictOldest)
 	}
+	if cfg.leaderElectionNamespace != "voltrash-system" {
+		t.Fatalf("leaderElectionNamespace = %q, want voltrash-system", cfg.leaderElectionNamespace)
+	}
 }
 
 func TestValidateFlagsRejectsInvalidInputs(t *testing.T) {
@@ -97,6 +101,7 @@ func TestValidateFlagsRejectsInvalidInputs(t *testing.T) {
 		{"invalid max-concurrent-reconciles", func(f *managerFlags) { f.maxConcurrentReconciles = 0 }},
 		{"empty metrics-cert-name when path set", func(f *managerFlags) { f.metricsCertPath = "/certs"; f.metricsCertName = "" }},
 		{"empty metrics-cert-key when path set", func(f *managerFlags) { f.metricsCertPath = "/certs"; f.metricsCertKey = "" }},
+		{"invalid leader-election-namespace", func(f *managerFlags) { f.leaderElectionNamespace = "Bad_NS" }},
 	}
 
 	for _, tt := range tests {

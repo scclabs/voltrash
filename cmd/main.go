@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -87,6 +88,7 @@ type managerFlags struct {
 	maxTrashedBytesPerNSRaw  string
 	quotaExceededPolicyRaw   string
 	enableLeaderElection     bool
+	leaderElectionNamespace  string
 	secureMetrics            bool
 	enableHTTP2              bool
 	kubeAPIQPS               float64
@@ -95,16 +97,17 @@ type managerFlags struct {
 }
 
 type parsedConfig struct {
-	defaultRetention       time.Duration
-	maxRetention           time.Duration
-	expiringSoonThreshold  time.Duration
-	includeStorageClasses  map[string]struct{}
-	excludeStorageClasses  map[string]struct{}
-	excludeNamespaces      map[string]struct{}
-	namespaceSelector      labels.Selector
-	maxTrashedVolumesPerNS int
-	maxTrashedBytesPerNS   int64
-	quotaExceededPolicy    string
+	defaultRetention        time.Duration
+	maxRetention            time.Duration
+	expiringSoonThreshold   time.Duration
+	includeStorageClasses   map[string]struct{}
+	excludeStorageClasses   map[string]struct{}
+	excludeNamespaces       map[string]struct{}
+	namespaceSelector       labels.Selector
+	maxTrashedVolumesPerNS  int
+	maxTrashedBytesPerNS    int64
+	quotaExceededPolicy     string
+	leaderElectionNamespace string
 }
 
 func bindFlags(f *managerFlags) {
@@ -150,6 +153,8 @@ func bindFlags(f *managerFlags) {
 	flag.BoolVar(&f.enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
+	flag.StringVar(&f.leaderElectionNamespace, "leader-election-namespace", "",
+		"Namespace used for the leader election Lease (defaults to the in-cluster Pod namespace when empty).")
 	flag.BoolVar(&f.secureMetrics, "metrics-secure", true,
 		"If set, the metrics endpoint is served securely via HTTPS. "+
 			"Use --metrics-secure=false to use HTTP instead.")
@@ -216,6 +221,14 @@ func validateFlags(f *managerFlags) (parsedConfig, error) {
 			"invalid metrics TLS cert configuration: --metrics-cert-name and --metrics-cert-key " +
 				"must be non-empty when --metrics-cert-path is set",
 		)
+	}
+
+	cfg.leaderElectionNamespace = strings.TrimSpace(f.leaderElectionNamespace)
+	if cfg.leaderElectionNamespace != "" {
+		if errs := validation.IsDNS1123Label(cfg.leaderElectionNamespace); len(errs) > 0 {
+			return cfg, fmt.Errorf("invalid --leader-election-namespace %q: %s",
+				f.leaderElectionNamespace, strings.Join(errs, "; "))
+		}
 	}
 
 	cfg.includeStorageClasses = trash.ParseCSVSet(f.includeStorageClassesRaw)
@@ -321,6 +334,7 @@ func main() {
 		HealthProbeBindAddress:        f.probeAddr,
 		LeaderElection:                f.enableLeaderElection,
 		LeaderElectionID:              "voltrash.scclabs.dev",
+		LeaderElectionNamespace:       cfg.leaderElectionNamespace,
 		LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {

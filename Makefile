@@ -63,6 +63,20 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes.
 test: manifests generate fmt vet setup-envtest ## Run the tests against envtest with the race detector.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -race ./... -coverprofile cover.out
 
+E2E_TIMEOUT ?= 20m
+
+.PHONY: test-e2e-process
+test-e2e-process: manifests generate fmt vet setup-envtest ## Run real-binary process/fault-injection E2E tests against envtest.
+	E2E_SKIP_CLUSTER=1 KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -tags=e2e -race -v -count=1 -timeout $(E2E_TIMEOUT) -run '^TestE2EProcess' ./test/e2e/...
+
+.PHONY: test-e2e-cluster
+test-e2e-cluster: fmt vet ## Run live-cluster full-stack E2E tests against the configured Kubernetes context.
+	go test -tags=e2e -race -v -count=1 -timeout $(E2E_TIMEOUT) -run '^TestE2ECluster' ./test/e2e/...
+
+.PHONY: test-e2e
+test-e2e: manifests generate fmt vet setup-envtest ## Run the full automated E2E suite (process fault-injection + live cluster).
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -tags=e2e -race -v -count=1 -timeout $(E2E_TIMEOUT) ./test/e2e/...
+
 .PHONY: build
 build: manifests generate fmt vet ## Build the manager binary.
 	go build -trimpath -ldflags="-s -w" -o bin/manager ./cmd
