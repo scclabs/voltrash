@@ -177,6 +177,17 @@ func TestRecoverOrphanSuccessAndSafety(t *testing.T) {
 		if _, err := h.c.GetPVC(context.Background(), "tenant-b", "db-0"); err != nil {
 			t.Fatalf("expected PVC created with --force -y, got %v", err)
 		}
+		if _, err := h.c.GetTrashedVolume(context.Background(), "tenant-a", "db-0-11111111"); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected superseded TrashedVolume deleted on --force recovery, got err=%v", err)
+		}
+		updatedLivePV, err := h.c.GetPV(context.Background(), "pv-live")
+		if err != nil {
+			t.Fatalf("get updated pv-live: %v", err)
+		}
+		if updatedLivePV.Annotations[trash.AnnotationTrashedVolume] != orphanRecoveryFallbackView {
+			t.Fatalf("expected trashed-volume annotation overwritten to %q, got %q",
+				orphanRecoveryFallbackView, updatedLivePV.Annotations[trash.AnnotationTrashedVolume])
+		}
 	})
 
 	t.Run("safety-refusals", func(t *testing.T) {

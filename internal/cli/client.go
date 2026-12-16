@@ -64,6 +64,7 @@ type Client interface {
 	GetTrashedVolume(ctx context.Context, ns, name string) (*voltrashv1alpha1.TrashedVolume, error)
 	ListTrashedVolumes(ctx context.Context, ns string, opts metav1.ListOptions) (*voltrashv1alpha1.TrashedVolumeList, error)
 	PatchTrashedVolume(ctx context.Context, ns, name string, patch []byte) (*voltrashv1alpha1.TrashedVolume, error)
+	DeleteTrashedVolume(ctx context.Context, ns, name string, opts metav1.DeleteOptions) error
 	WatchTrashedVolumes(ctx context.Context, ns string, opts metav1.ListOptions) (watch.Interface, error)
 }
 
@@ -244,6 +245,16 @@ func (c *kubeClient) PatchTrashedVolume(ctx context.Context, ns, name string, pa
 		return nil, err
 	}
 	return out, nil
+}
+
+func (c *kubeClient) DeleteTrashedVolume(ctx context.Context, ns, name string, opts metav1.DeleteOptions) error {
+	return c.vt.Delete().
+		Namespace(ns).
+		Resource(trashedVolumesRes).
+		Name(name).
+		Body(&opts).
+		Do(ctx).
+		Error()
 }
 
 func (c *kubeClient) WatchTrashedVolumes(ctx context.Context, ns string, opts metav1.ListOptions) (watch.Interface, error) {

@@ -300,7 +300,7 @@ func BenchmarkQuotaCheckAtScale(b *testing.B) {
 		r := &TrashReconciler{MaxTrashedVolumesPerNamespace: n + 100}
 		r.quotaTracker.attached.Store(true)
 		for i := range n {
-			r.quotaTracker.recordTrashed(fmt.Sprintf("pv-%05d", i), "ns-bench", 10*1024*1024*1024)
+			r.quotaTracker.recordTrashed(fmt.Sprintf("pv-%05d", i), "ns-bench", 10*1024*1024*1024, "", time.Time{})
 		}
 		b.ReportAllocs()
 		b.ResetTimer()

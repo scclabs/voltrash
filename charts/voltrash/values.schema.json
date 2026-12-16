@@ -29,10 +29,20 @@
     "env": { "type": "array", "items": { "type": "object" } },
     "extraArgs": { "type": "array", "items": { "type": "string" } },
     "defaultRetention": { "type": "string", "minLength": 1 },
-    "maxRetention": { "type": ["string", "integer"] },
+    "maxRetention": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "integer", "enum": [0] }
+      ]
+    },
     "allowPurge": { "type": "boolean" },
     "pauseExpiry": { "type": "boolean" },
-    "expiringSoonThreshold": { "type": ["string", "integer"] },
+    "expiringSoonThreshold": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "integer", "enum": [0] }
+      ]
+    },
     "tuning": {
       "type": "object",
       "additionalProperties": false,
@@ -117,8 +127,20 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
-        "minAvailable": { "type": ["integer", "string", "null"] },
-        "maxUnavailable": { "type": ["integer", "string", "null"] }
+        "minAvailable": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0 },
+            { "type": "string", "pattern": "^([0-9]+|([0-9]|[1-9][0-9]|100)%)$" }
+          ]
+        },
+        "maxUnavailable": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0 },
+            { "type": "string", "pattern": "^([0-9]+|([0-9]|[1-9][0-9]|100)%)$" }
+          ]
+        }
       }
     },
     "networkPolicy": {

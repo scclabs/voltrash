@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 
+	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
 	"github.com/scclabs/voltrash/internal/trash"
 )
 
@@ -131,7 +132,7 @@ func (a *App) runRecoverOrphan(ctx context.Context, opts GlobalOptions, args []s
 	}
 	pvName := pos[0]
 
-	pv, targetNS, resolvedClaim, err := validateOrphanRecovery(ctx, c, pvName, toNamespace, claimName, force)
+	pv, targetNS, resolvedClaim, supersededTV, err := validateOrphanRecovery(ctx, c, pvName, toNamespace, claimName, force)
 	if err != nil {
 		return err
 	}
@@ -168,6 +169,9 @@ func (a *App) runRecoverOrphan(ctx context.Context, opts GlobalOptions, args []s
 		a.rollbackUnboundPVC(ctx, c, createdPVC)
 		return fmt.Errorf("patch persistentvolume %s: %w", pv.Name, err)
 	}
+	if supersededTV != nil {
+		a.cleanupSupersededTrashedVolume(ctx, c, supersededTV)
+	}
 
 	if !wait {
 		_, err := fmt.Fprintf(a.Out, "Initiated orphan recovery of pv/%s to %s/%s\n", pv.Name, targetNS.Name, resolvedClaim)
@@ -195,77 +199,81 @@ func validateOrphanRecovery(
 	c Client,
 	pvName, toNamespace, claimName string,
 	force bool,
-) (*corev1.PersistentVolume, *corev1.Namespace, string, error) {
+) (*corev1.PersistentVolume, *corev1.Namespace, string, *voltrashv1alpha1.TrashedVolume, error) {
 	pv, err := c.GetPV(ctx, pvName)
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("get persistentvolume %s: %w", pvName, err)
+		return nil, nil, "", nil, fmt.Errorf("get persistentvolume %s: %w", pvName, err)
 	}
 	if !pv.DeletionTimestamp.IsZero() {
-		return nil, nil, "", fmt.Errorf("pv/%s is being deleted", pv.Name)
+		return nil, nil, "", nil, fmt.Errorf("pv/%s is being deleted", pv.Name)
 	}
 	if pv.Status.Phase != corev1.VolumeReleased {
-		return nil, nil, "", fmt.Errorf("pv/%s must be in Released phase (current phase: %s)", pv.Name, pv.Status.Phase)
+		return nil, nil, "", nil, fmt.Errorf("pv/%s must be in Released phase (current phase: %s)", pv.Name, pv.Status.Phase)
 	}
 	if !trash.IsManaged(pv.Labels) {
-		return nil, nil, "", fmt.Errorf("pv/%s is not managed by voltrash (missing %s=%s)", pv.Name, trash.LabelManaged, trash.ValueTrue)
+		return nil, nil, "", nil, fmt.Errorf("pv/%s is not managed by voltrash (missing %s=%s)", pv.Name, trash.LabelManaged, trash.ValueTrue)
 	}
 	if !trash.IsTrashed(pv.Labels) {
-		return nil, nil, "", fmt.Errorf("pv/%s is not marked as trashed (missing %s=%s)", pv.Name, trash.LabelTrash, trash.ValueTrue)
+		return nil, nil, "", nil, fmt.Errorf("pv/%s is not marked as trashed (missing %s=%s)", pv.Name, trash.LabelTrash, trash.ValueTrue)
 	}
 	if pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
-		return nil, nil, "", fmt.Errorf("pv/%s reclaim policy must be Retain (current: %s)", pv.Name, pv.Spec.PersistentVolumeReclaimPolicy)
+		return nil, nil, "", nil, fmt.Errorf("pv/%s reclaim policy must be Retain (current: %s)", pv.Name, pv.Spec.PersistentVolumeReclaimPolicy)
 	}
 	capQty, ok := pv.Spec.Capacity[corev1.ResourceStorage]
 	if !ok || capQty.Sign() <= 0 {
-		return nil, nil, "", fmt.Errorf("pv/%s has no positive storage capacity", pv.Name)
+		return nil, nil, "", nil, fmt.Errorf("pv/%s has no positive storage capacity", pv.Name)
 	}
 	if len(pv.Spec.AccessModes) == 0 {
-		return nil, nil, "", fmt.Errorf("pv/%s has no accessModes", pv.Name)
+		return nil, nil, "", nil, fmt.Errorf("pv/%s has no accessModes", pv.Name)
 	}
 
 	if claimName == "" {
 		if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Name == "" {
-			return nil, nil, "", fmt.Errorf("--claim-name is required because pv/%s has no spec.claimRef.name", pv.Name)
+			return nil, nil, "", nil, fmt.Errorf("--claim-name is required because pv/%s has no spec.claimRef.name", pv.Name)
 		}
 		claimName = pv.Spec.ClaimRef.Name
 	}
 	if err := validateClaimName(claimName); err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", nil, err
 	}
 
 	targetNS, err := c.GetNamespace(ctx, toNamespace)
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("get target namespace %s: %w", toNamespace, err)
+		return nil, nil, "", nil, fmt.Errorf("get target namespace %s: %w", toNamespace, err)
 	}
 	if !targetNS.DeletionTimestamp.IsZero() {
-		return nil, nil, "", fmt.Errorf("target namespace %s is terminating", toNamespace)
+		return nil, nil, "", nil, fmt.Errorf("target namespace %s is terminating", toNamespace)
 	}
 	if targetNS.UID == "" {
-		return nil, nil, "", fmt.Errorf("target namespace %s has no UID", toNamespace)
+		return nil, nil, "", nil, fmt.Errorf("target namespace %s has no UID", toNamespace)
 	}
 
 	if _, err := c.GetPVC(ctx, toNamespace, claimName); err == nil {
-		return nil, nil, "", fmt.Errorf("target persistentvolumeclaim %s/%s already exists", toNamespace, claimName)
+		return nil, nil, "", nil, fmt.Errorf("target persistentvolumeclaim %s/%s already exists", toNamespace, claimName)
 	} else if !apierrors.IsNotFound(err) {
-		return nil, nil, "", fmt.Errorf("check target persistentvolumeclaim %s/%s: %w", toNamespace, claimName, err)
+		return nil, nil, "", nil, fmt.Errorf("check target persistentvolumeclaim %s/%s: %w", toNamespace, claimName, err)
 	}
 
+	isOrphan, activeTV, orphanErr := inspectPVOrphan(ctx, c, pv, targetNS)
 	if !force {
-		isOrphan, activeTV, err := inspectPVOrphan(ctx, c, pv, targetNS)
-		if err != nil {
-			return nil, nil, "", fmt.Errorf("verify orphan status of pv/%s: %w", pv.Name, err)
+		if orphanErr != nil {
+			return nil, nil, "", nil, fmt.Errorf("verify orphan status of pv/%s: %w", pv.Name, orphanErr)
 		}
 		if !isOrphan {
 			if activeTV != nil {
-				return nil, nil, "", fmt.Errorf(
+				return nil, nil, "", nil, fmt.Errorf(
 					"pv/%s is not orphaned (active trashedvolume %s/%s exists); use 'kubectl voltrash restore' or pass --force to override",
 					pv.Name, activeTV.Namespace, activeTV.Name)
 			}
-			return nil, nil, "", fmt.Errorf("pv/%s is not orphaned; pass --force to override", pv.Name)
+			return nil, nil, "", nil, fmt.Errorf("pv/%s is not orphaned; pass --force to override", pv.Name)
 		}
 	}
+	var supersededTV *voltrashv1alpha1.TrashedVolume
+	if force && orphanErr == nil && !isOrphan && activeTV != nil {
+		supersededTV = activeTV
+	}
 
-	return pv, targetNS, claimName, nil
+	return pv, targetNS, claimName, supersededTV, nil
 }
 
 func buildRecoveredPVC(
@@ -319,10 +327,8 @@ func (a *App) patchPVForOrphanRecovery(
 ) error {
 	ann := map[string]*string{
 		trash.AnnotationNamespaceUID:     new(string(targetNS.UID)),
+		trash.AnnotationTrashedVolume:    new(orphanRecoveryFallbackView),
 		trash.AnnotationTrashedVolumeUID: new(string(trash.AbandonedUID)),
-	}
-	if pv.Annotations[trash.AnnotationTrashedVolume] == "" {
-		ann[trash.AnnotationTrashedVolume] = new(orphanRecoveryFallbackView)
 	}
 	if pvc.UID != "" {
 		ann[trash.AnnotationClaimUID] = new(string(pvc.UID))
@@ -382,6 +388,20 @@ func (a *App) rollbackUnboundPVC(ctx context.Context, c Client, pvc *corev1.Pers
 	}
 	if err := c.DeletePVC(cleanupCtx, pvc.Namespace, pvc.Name, deleteOpts); err != nil && !apierrors.IsNotFound(err) {
 		_, _ = fmt.Fprintf(a.Err, "Warning: failed to roll back unbound pvc %s/%s: %v\n", pvc.Namespace, pvc.Name, err)
+	}
+}
+
+func (a *App) cleanupSupersededTrashedVolume(ctx context.Context, c Client, tv *voltrashv1alpha1.TrashedVolume) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackCleanupTimeout)
+	defer cancel()
+
+	var deleteOpts metav1.DeleteOptions
+	if tv.UID != "" {
+		uid := tv.UID
+		deleteOpts.Preconditions = &metav1.Preconditions{UID: &uid}
+	}
+	if err := c.DeleteTrashedVolume(cleanupCtx, tv.Namespace, tv.Name, deleteOpts); err != nil && !apierrors.IsNotFound(err) {
+		_, _ = fmt.Fprintf(a.Err, "Warning: failed to delete superseded trashedvolume %s/%s: %v\n", tv.Namespace, tv.Name, err)
 	}
 }
 

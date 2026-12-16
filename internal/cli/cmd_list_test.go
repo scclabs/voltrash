@@ -154,6 +154,24 @@ func TestListTrashedVolumes(t *testing.T) {
 		if err := h.app.Run(context.Background(), []string{"list", "--orphans", "--claim", "foo"}); err == nil {
 			t.Fatal("expected error when --claim is combined with --orphans")
 		}
+		if err := h.app.Run(context.Background(), []string{"list", "--claim", "INVALID/CLAIM"}); err == nil {
+			t.Fatal("expected error on invalid non-DNS1123 --claim")
+		}
+	})
+
+	t.Run("long-names-over-63-chars-fall-back-to-client-side-spec-filter", func(t *testing.T) {
+		longClaim := "pvc-" + strings.Repeat("a", 70)
+		tvLong := makeTV("demo", "pvc-aaaa-99999999", longClaim, "pv-long", "fast", "10Gi", "tv-uid-long",
+			fixedNow.Add(-time.Hour), fixedNow.Add(24*time.Hour), voltrashv1alpha1.TrashedVolumePhaseTrashed)
+		// Controller omits index label when claim name exceeds 63 characters.
+		h := newTestHarness(t, "demo", fakeHooks{}, tv1, tvLong)
+		if err := h.app.Run(context.Background(), []string{"list", "--claim", longClaim}); err != nil {
+			t.Fatalf("list --claim >63 chars error = %v", err)
+		}
+		out := h.out.String()
+		if !strings.Contains(out, "pvc-aaaa-99999999") || strings.Contains(out, "data-0-11111111") {
+			t.Fatalf("unexpected output for >63-char --claim:\n%s", out)
+		}
 	})
 }
 

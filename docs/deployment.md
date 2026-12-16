@@ -14,7 +14,7 @@ helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
 
 ### 生产推荐配置示例
 
-> 若集群未安装 Prometheus Operator（`monitoring.coreos.com/v1` CRD），请移除下面示例中的 `metrics.serviceMonitor.enabled=true` 与 `metrics.prometheusRule.enabled=true`。
+> 若集群未安装 Prometheus Operator（`monitoring.coreos.com/v1` CRD），请移除下面示例中的 `metrics.serviceMonitor.enabled=true` 与 `metrics.prometheusRule.enabled=true`。启用 `networkPolicy.enabled=true` 与 HTTPS 指标抓取时，请确保抓取组件所在 Namespace 带有 `metrics: enabled` 标签（或配置 `networkPolicy.metricsIngressFrom`），将抓取 ServiceAccount 绑定至 `<fullname>-metrics-reader` ClusterRole，并在禁止 `bearerTokenFile` 文件读取的环境中改用 `metrics.serviceMonitor.authorization`。
 
 ```bash
 helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
@@ -124,7 +124,7 @@ helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
 | `VoltrashOverdueTrashedVolumes` | `sum(voltrash_overdue_trashed_volumes) > 0 and on() max(voltrash_expiry_paused) == 0` | `overdueFor`（默认 `30m`） | 自动到期启用期间存在逾期未回收的卷（暂停到期时自动抑制，避免重复告警） |
 | `VoltrashExpiryPaused` | `max(voltrash_expiry_paused) == 1` | `pausedFor`（默认 `2h`） | 自动到期已长时间暂停，提醒维护结束后及时恢复 |
 | `VoltrashOrphanTrashedVolumes` | `sum(voltrash_orphan_trashed_volumes) > 0` | `orphanFor`（默认 `1h`） | 存在无活跃视图的孤儿回收站 PV，可使用 `kubectl voltrash list --orphans` 排查 |
-| `VoltrashRestoreInvalidSpike` | `increase(voltrash_operations_total{operation=~"restore\|purge",result="invalid"}[15m]) > 0` | 立即 | 出现归属/UID/元数据校验拒绝的恢复或清空请求，提示排查越权或伪造视图 |
+| `VoltrashRestoreInvalidSpike` | `increase(voltrash_operations_total{operation=~"restore\|purge\|extend",result="invalid"}[15m]) > 0` | 立即 | 出现归属/UID/元数据校验拒绝的恢复、清空或延期请求，提示排查越权或伪造视图 |
 | `VoltrashQuotaExceeded` | `increase(voltrash_operations_total{operation="quota",result=~"exceeded\|evicted"}[15m]) > 0` | 立即 | 命名空间触发回收站配额超限或驱逐，提示评估配额与存储压力 |
 
 启用 HTTPS 指标鉴权时，Chart 会额外创建 `<fullname>-metrics-reader` ClusterRole（授予 `nonResourceURLs: ["/metrics"]` 的 `get` 权限），将其绑定到 Prometheus 的 ServiceAccount 即可安全抓取。若集群未安装 Prometheus Operator，保持 `serviceMonitor.enabled=false` 与 `prometheusRule.enabled=false` 即可独立运行。
@@ -160,14 +160,18 @@ kubectl voltrash version
 
 ## 卸载与彻底清理
 
-`helm uninstall` 不会删除 `TrashedVolume` CRD（位于 `charts/voltrash/crds/`），已托管的 PV 也会继续保持 `Retain`。若需彻底卸载并还原所有托管 PV 的回收策略，请在确认**所有 `Released` 状态的回收站卷均可立即销毁**后再执行：
+`helm uninstall` 不会删除 `TrashedVolume` CRD（位于 `charts/voltrash/crds/`），已托管的 PV 也会继续保持 `Retain`。若需彻底卸载并还原所有托管 PV 的回收策略，请在确认**所有 `Released` 状态的回收站卷均可立即销毁**后再按顺序执行：
 
 ```bash
-# 1. 还原全部托管 PV 的回收策略并移除 voltrash 标记
-kubectl get pv -l voltrash.scclabs.dev/managed=true -o name | xargs -r -I{} \
-  kubectl patch {} --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"},"metadata":{"labels":{"voltrash.scclabs.dev/managed":null,"voltrash.scclabs.dev/trash":null},"annotations":{"voltrash.scclabs.dev/original-reclaim-policy":null,"voltrash.scclabs.dev/trashed-at":null,"voltrash.scclabs.dev/expire-at":null,"voltrash.scclabs.dev/trashed-volume":null,"voltrash.scclabs.dev/trashed-volume-uid":null,"voltrash.scclabs.dev/namespace-uid":null,"voltrash.scclabs.dev/claim-uid":null}}}'
+# 1. 先卸载 voltrash 控制器（防止运行中的 ProtectReconciler 将 Bound PV 重新改为 Retain）
+helm uninstall voltrash -n voltrash-system
 
-# 2. 清理残留 TrashedVolume 并（可选）删除 CRD
+# 2. 还原全部托管 PV 的回收策略并移除 voltrash 标记（兼容 macOS 与 Linux）
+for pv in $(kubectl get pv -l voltrash.scclabs.dev/managed=true -o name); do
+  kubectl patch "$pv" --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"},"metadata":{"labels":{"voltrash.scclabs.dev/managed":null,"voltrash.scclabs.dev/trash":null},"annotations":{"voltrash.scclabs.dev/original-reclaim-policy":null,"voltrash.scclabs.dev/trashed-at":null,"voltrash.scclabs.dev/expire-at":null,"voltrash.scclabs.dev/trashed-volume":null,"voltrash.scclabs.dev/trashed-volume-uid":null,"voltrash.scclabs.dev/namespace-uid":null,"voltrash.scclabs.dev/claim-uid":null,"voltrash.scclabs.dev/purging":null}}}'
+done
+
+# 3. 清理残留 TrashedVolume 并（可选）删除 CRD
 kubectl delete trashedvolumes --all -A
 kubectl delete crd trashedvolumes.voltrash.scclabs.dev
 ```

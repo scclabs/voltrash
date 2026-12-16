@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/spf13/pflag"
@@ -33,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	voltrashv1alpha1 "github.com/scclabs/voltrash/api/v1alpha1"
 	"github.com/scclabs/voltrash/internal/trash"
@@ -100,15 +102,16 @@ func (a *App) runList(ctx context.Context, opts GlobalOptions, args []string) er
 		return a.listOrphans(ctx, c, opts, sel, chunkSize, outFmt)
 	}
 
-	sel, err = addIndexedLabelFilter(sel, trash.LabelClaim, "--claim", claimFilter)
+	var clientFilters tvSpecFilters
+	sel, clientFilters.claim, err = addIndexedLabelFilter(sel, trash.LabelClaim, "--claim", claimFilter)
 	if err != nil {
 		return err
 	}
-	sel, err = addIndexedLabelFilter(sel, trash.LabelStorageClass, "--storage-class", scFilter)
+	sel, clientFilters.storageClass, err = addIndexedLabelFilter(sel, trash.LabelStorageClass, "--storage-class", scFilter)
 	if err != nil {
 		return err
 	}
-	sel, err = addIndexedLabelFilter(sel, trash.LabelVolume, "--volume", volumeFilter)
+	sel, clientFilters.volume, err = addIndexedLabelFilter(sel, trash.LabelVolume, "--volume", volumeFilter)
 	if err != nil {
 		return err
 	}
@@ -117,22 +120,47 @@ func (a *App) runList(ctx context.Context, opts GlobalOptions, args []string) er
 	if err != nil {
 		return err
 	}
-	return a.listTrashedVolumes(ctx, c, opts, defaultNS, sel, chunkSize, outFmt)
+	return a.listTrashedVolumes(ctx, c, opts, defaultNS, sel, clientFilters, chunkSize, outFmt)
 }
 
-func addIndexedLabelFilter(sel labels.Selector, key, flagName, value string) (labels.Selector, error) {
+type tvSpecFilters struct {
+	claim        string
+	storageClass string
+	volume       string
+}
+
+func (f tvSpecFilters) matches(tv *voltrashv1alpha1.TrashedVolume) bool {
+	if f.claim != "" && tv.Spec.ClaimName != f.claim {
+		return false
+	}
+	if f.storageClass != "" && tv.Spec.StorageClassName != f.storageClass {
+		return false
+	}
+	if f.volume != "" && tv.Spec.VolumeName != f.volume {
+		return false
+	}
+	return true
+}
+
+func addIndexedLabelFilter(sel labels.Selector, key, flagName, value string) (labels.Selector, string, error) {
 	if value == "" {
-		return sel, nil
+		return sel, "", nil
 	}
-	lv, ok := trash.LabelValue(value)
-	if !ok {
-		return nil, fmt.Errorf("invalid %s value %q for label filter", flagName, value)
+	if lv, ok := trash.LabelValue(value); ok {
+		req, err := labels.NewRequirement(key, selection.Equals, []string{lv})
+		if err != nil {
+			return nil, "", err
+		}
+		return sel.Add(*req), "", nil
 	}
-	req, err := labels.NewRequirement(key, selection.Equals, []string{lv})
-	if err != nil {
-		return nil, err
+	// Kubernetes PVC, PV, and StorageClass names can be DNS-1123 subdomains up
+	// to 253 characters, whereas labels cap at 63 characters (so controller
+	// omits the index label on >63-char names). Fall back to client-side spec
+	// filtering for valid >63-char DNS-1123 subdomain names.
+	if errs := validation.IsDNS1123Subdomain(value); len(errs) > 0 {
+		return nil, "", fmt.Errorf("invalid %s value %q: %s", flagName, value, strings.Join(errs, "; "))
 	}
-	return sel.Add(*req), nil
+	return sel, value, nil
 }
 
 func (a *App) listTrashedVolumes(
@@ -141,6 +169,7 @@ func (a *App) listTrashedVolumes(
 	opts GlobalOptions,
 	defaultNS string,
 	sel labels.Selector,
+	clientFilters tvSpecFilters,
 	chunkSize int64,
 	outFmt string,
 ) error {
@@ -165,7 +194,9 @@ func (a *App) listTrashedVolumes(
 			return fmt.Errorf("list trashed volumes: %w", err)
 		}
 		for i := range page.Items {
-			ptrs = append(ptrs, &page.Items[i])
+			if clientFilters.matches(&page.Items[i]) {
+				ptrs = append(ptrs, &page.Items[i])
+			}
 		}
 		if page.Continue == "" {
 			break

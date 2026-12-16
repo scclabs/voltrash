@@ -94,6 +94,12 @@ jobs:
       - name: Set up Helm
         uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
 
+      - name: Render Kustomize manifests
+        run: |
+          kubectl kustomize config/default >/dev/null
+          kubectl kustomize config/prometheus >/dev/null
+          kubectl kustomize config/network-policy >/dev/null
+
       - name: Lint Helm chart
         run: make helm-lint
 
@@ -153,3 +159,6 @@ jobs:
           ! helm template voltrash charts/voltrash --set replicas=1 --set podDisruptionBudget.enabled=true >/dev/null 2>&1
           ! helm template voltrash charts/voltrash --set replicas=2 --set leaderElection=true --set podDisruptionBudget.enabled=true --set podDisruptionBudget.minAvailable=2 >/dev/null 2>&1
           ! helm template voltrash charts/voltrash --set replicas=2 --set leaderElection=true --set podDisruptionBudget.enabled=true --set podDisruptionBudget.maxUnavailable=0 >/dev/null 2>&1
+          ! helm template voltrash charts/voltrash --set replicas=2 --set leaderElection=true --set podDisruptionBudget.enabled=true --set podDisruptionBudget.maxUnavailable="0%" >/dev/null 2>&1
+          ! helm template voltrash charts/voltrash --set replicas=2 --set leaderElection=true --set podDisruptionBudget.enabled=true --set podDisruptionBudget.minAvailable="100%" >/dev/null 2>&1
+          ! helm template voltrash charts/voltrash --set maxRetention=720 >/dev/null 2>&1

@@ -38,12 +38,12 @@ spec:
             summary: "Voltrash has orphaned trashed volumes without active TrashedVolume views"
             description: "{{`{{ $value }}`}} trashed PersistentVolume(s) have no active owning TrashedVolume (e.g. after Namespace deletion or recreation). Inspect them with `kubectl voltrash list --orphans`."
         - alert: VoltrashRestoreInvalidSpike
-          expr: 'increase(voltrash_operations_total{operation=~"restore|purge",result="invalid"}[15m]) > 0'
+          expr: 'increase(voltrash_operations_total{operation=~"restore|purge|extend",result="invalid"}[15m]) > 0'
           labels:
             severity: warning
           annotations:
-            summary: "Voltrash rejected invalid restore or purge requests"
-            description: "Voltrash rejected {{`{{ $labels.operation }}`}} requests due to ownership, namespace UID, or view UID validation failures in the last 15 minutes. Investigate forged TrashedVolume objects or namespace recreation."
+            summary: "Voltrash rejected invalid restore, purge, or extend requests"
+            description: "Voltrash rejected {{`{{ $labels.operation }}`}} requests due to ownership, namespace UID, view UID, or restore metadata validation failures in the last 15 minutes. Investigate forged TrashedVolume objects or namespace recreation."
         - alert: VoltrashQuotaExceeded
           expr: 'increase(voltrash_operations_total{operation="quota",result=~"exceeded|evicted"}[15m]) > 0'
           labels:

@@ -23,6 +23,7 @@ import (
 	"hash/fnv"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -83,10 +84,12 @@ const (
 	msgPurgeDisabledGlobal = "Immediate purge is disabled by operator configuration"
 	msgExpiryPaused        = "Automatic expiration reclamation is paused by operator configuration"
 
-	maxTrackedConflicts  = 10000
-	nsQuotaLockStripes   = 256
-	freshTVPatchAttempts = 3
-	authenticTimeSkew    = 2 * time.Minute
+	maxTrackedConflicts        = 10000
+	nsQuotaLockStripes         = 256
+	freshTVPatchAttempts       = 3
+	authenticTimeSkew          = 2 * time.Minute
+	restorableBindPollInterval = 15 * time.Second
+	optimisticQuotaGraceWindow = 2 * time.Second
 )
 
 var conflictBackoffSchedule = [...]time.Duration{
@@ -109,11 +112,25 @@ type conflictState struct {
 type quotaPVEntry struct {
 	namespace string
 	bytes     int64
+	rv        uint64
+	active    bool
+	updatedAt time.Time
+}
+
+func parseRVUint(rv string) uint64 {
+	if rv == "" {
+		return 0
+	}
+	v, err := strconv.ParseUint(rv, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
 }
 
 // namespaceQuotaTracker maintains O(1) per-namespace trashed volume counts and
-// bytes from shared PV informer events plus optimistic local intake/reclaim
-// updates so quota checks never scan/copy thousands of PVs on intake.
+// bytes from shared PV informer events plus RV-ordered optimistic local
+// intake/reclaim updates so quota checks never scan/copy thousands of PVs on intake.
 type namespaceQuotaTracker struct {
 	attached atomic.Bool
 
@@ -131,38 +148,82 @@ func (t *namespaceQuotaTracker) initLocked() {
 	}
 }
 
-func (t *namespaceQuotaTracker) recordTrashed(pvName, ns string, bytes int64) {
+func (t *namespaceQuotaTracker) recordTrashed(pvName, ns string, bytes int64, rv string, optimisticAt time.Time) {
 	if pvName == "" || ns == "" {
 		return
 	}
+	rvNum := parseRVUint(rv)
 	t.mu.Lock()
 	t.initLocked()
 	if prev, ok := t.byPV[pvName]; ok {
-		if prev.namespace == ns && prev.bytes == bytes {
+		if rvNum > 0 && prev.rv > 0 && (rvNum < prev.rv || (rvNum == prev.rv && !prev.active)) {
 			t.mu.Unlock()
 			return
 		}
-		t.removeLocked(pvName, prev)
+		if prev.active && prev.namespace == ns && prev.bytes == bytes {
+			if rvNum > prev.rv {
+				prev.rv = rvNum
+			}
+			if optimisticAt.IsZero() {
+				prev.updatedAt = time.Time{}
+			}
+			t.byPV[pvName] = prev
+			t.mu.Unlock()
+			return
+		}
+		if prev.active {
+			t.decrementNSLocked(prev)
+		}
+		if prev.rv > rvNum {
+			rvNum = prev.rv
+		}
 	}
-	t.byPV[pvName] = quotaPVEntry{namespace: ns, bytes: bytes}
+	t.byPV[pvName] = quotaPVEntry{
+		namespace: ns,
+		bytes:     bytes,
+		rv:        rvNum,
+		active:    true,
+		updatedAt: optimisticAt,
+	}
 	t.nsCount[ns]++
 	t.nsBytes[ns] = saturatingAddInt64(t.nsBytes[ns], bytes)
 	t.mu.Unlock()
 }
 
-func (t *namespaceQuotaTracker) recordRemoved(pvName string) {
+func (t *namespaceQuotaTracker) recordRemoved(pvName, rv string, fromInformer bool) {
 	if pvName == "" {
 		return
 	}
+	rvNum := parseRVUint(rv)
 	t.mu.Lock()
-	if prev, ok := t.byPV[pvName]; ok {
-		t.removeLocked(pvName, prev)
+	t.initLocked()
+	prev, ok := t.byPV[pvName]
+	if ok {
+		if rvNum > 0 && prev.rv > 0 && rvNum < prev.rv {
+			t.mu.Unlock()
+			return
+		}
+		if prev.active {
+			t.decrementNSLocked(prev)
+		}
+		if fromInformer || (rvNum == 0 && prev.rv == 0) {
+			delete(t.byPV, pvName)
+		} else {
+			t.byPV[pvName] = quotaPVEntry{
+				rv:     max(prev.rv, rvNum),
+				active: false,
+			}
+		}
+	} else if !fromInformer && rvNum > 0 && len(t.byPV) < maxTrackedConflicts {
+		t.byPV[pvName] = quotaPVEntry{
+			rv:     rvNum,
+			active: false,
+		}
 	}
 	t.mu.Unlock()
 }
 
-func (t *namespaceQuotaTracker) removeLocked(pvName string, prev quotaPVEntry) {
-	delete(t.byPV, pvName)
+func (t *namespaceQuotaTracker) decrementNSLocked(prev quotaPVEntry) {
 	if n := t.nsCount[prev.namespace] - 1; n > 0 {
 		t.nsCount[prev.namespace] = n
 		t.nsBytes[prev.namespace] = max(t.nsBytes[prev.namespace]-prev.bytes, 0)
@@ -177,11 +238,16 @@ func (t *namespaceQuotaTracker) observePV(obj any) {
 	if !ok {
 		return
 	}
-	if !pv.DeletionTimestamp.IsZero() || !trash.IsManaged(pv.Labels) || !trash.IsTrashed(pv.Labels) || pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Namespace == "" {
-		t.recordRemoved(pv.Name)
+	if !pv.DeletionTimestamp.IsZero() ||
+		pv.Status.Phase == corev1.VolumeBound ||
+		!trash.IsManaged(pv.Labels) ||
+		!trash.IsTrashed(pv.Labels) ||
+		pv.Spec.ClaimRef == nil ||
+		pv.Spec.ClaimRef.Namespace == "" {
+		t.recordRemoved(pv.Name, pv.ResourceVersion, true)
 		return
 	}
-	t.recordTrashed(pv.Name, pv.Spec.ClaimRef.Namespace, trash.PVStorageBytes(pv))
+	t.recordTrashed(pv.Name, pv.Spec.ClaimRef.Namespace, trash.PVStorageBytes(pv), pv.ResourceVersion, time.Time{})
 }
 
 func (t *namespaceQuotaTracker) deletePV(obj any) {
@@ -189,14 +255,21 @@ func (t *namespaceQuotaTracker) deletePV(obj any) {
 	if !ok {
 		return
 	}
-	t.recordRemoved(pv.Name)
+	t.mu.Lock()
+	if prev, exists := t.byPV[pv.Name]; exists {
+		if prev.active {
+			t.decrementNSLocked(prev)
+		}
+		delete(t.byPV, pv.Name)
+	}
+	t.mu.Unlock()
 }
 
 func (t *namespaceQuotaTracker) usageExcluding(ns, excludePV string) (int, int64) {
 	t.mu.RLock()
 	cnt := t.nsCount[ns]
 	bytes := t.nsBytes[ns]
-	if prev, ok := t.byPV[excludePV]; ok && prev.namespace == ns {
+	if prev, ok := t.byPV[excludePV]; ok && prev.active && prev.namespace == ns {
 		cnt--
 		bytes -= prev.bytes
 		if bytes < 0 {
@@ -205,6 +278,39 @@ func (t *namespaceQuotaTracker) usageExcluding(ns, excludePV string) (int, int64
 	}
 	t.mu.RUnlock()
 	return cnt, bytes
+}
+
+// reconcileNamespaceWithIndexed prunes any non-recent tracker entries for ns
+// missing from indexedSet and reports whether a brand-new optimistic intake is
+// still waiting to appear in the PV informer index.
+func (t *namespaceQuotaTracker) reconcileNamespaceWithIndexed(
+	ns, excludePV string,
+	indexedSet map[string]struct{},
+	now time.Time,
+) (count int, bytes int64, hasInFlightLag bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for pvName, entry := range t.byPV {
+		if !entry.active || entry.namespace != ns || pvName == excludePV {
+			continue
+		}
+		if _, inIndex := indexedSet[pvName]; inIndex {
+			continue
+		}
+		if !entry.updatedAt.IsZero() && now.Sub(entry.updatedAt) < optimisticQuotaGraceWindow {
+			hasInFlightLag = true
+			continue
+		}
+		t.decrementNSLocked(entry)
+		delete(t.byPV, pvName)
+	}
+	cnt := t.nsCount[ns]
+	b := t.nsBytes[ns]
+	if prev, ok := t.byPV[excludePV]; ok && prev.active && prev.namespace == ns {
+		cnt--
+		b = max(b-prev.bytes, 0)
+	}
+	return cnt, b, hasInFlightLag
 }
 
 func unwrapPVObject(obj any) (*corev1.PersistentVolume, bool) {
@@ -309,7 +415,7 @@ func (r *TrashReconciler) resolveRetentionFromMeta(
 		} else if present {
 			metrics.RecordOperation(metrics.OpRetention, metrics.ResultInvalid)
 			logf.FromContext(ctx).Info("Ignored invalid retention annotation on Namespace",
-				"namespace", ns.Name,
+				"claimNamespace", ns.Name,
 				"annotation", trash.AnnotationRetention,
 				"value", raw,
 				"error", parseErr.Error())
@@ -359,9 +465,8 @@ func (r *TrashReconciler) resolveRetentionFromMeta(
 		if sourceObj != nil {
 			metrics.RecordOperation(metrics.OpRetention, metrics.ResultCapped)
 			logf.FromContext(ctx).Info("Capped retention annotation to maximum retention",
-				"kind", sourceKind,
-				"name", sourceName,
-				"volume", pv.Name,
+				"sourceKind", sourceKind,
+				"sourceName", sourceName,
 				"requested", requested.String(),
 				"effectiveMax", effectiveMax.String())
 			recordEvent(r.Recorder, sourceObj, pv, corev1.EventTypeWarning, eventReasonRetentionCapped, eventActionTrash,
@@ -472,6 +577,9 @@ func (r *TrashReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	if tv != nil && tv.Spec.Purge {
 		return r.reconcilePurge(ctx, pv, tv, ns, nsLoaded)
 	}
+	if pv.Annotations[trash.AnnotationPurging] == trash.ValueTrue && pv.Status.Phase == corev1.VolumeReleased {
+		return ctrl.Result{}, r.reclaimPV(ctx, pv, nil, eventReasonPurged, eventActionPurge, metrics.OpPurge)
+	}
 
 	return r.reconcileExpiry(ctx, pv, tv, ns, nsLoaded, "")
 }
@@ -579,7 +687,7 @@ func (r *TrashReconciler) resolveNamespaceQuota(
 		if err != nil {
 			metrics.RecordOperation(metrics.OpQuota, metrics.ResultInvalid)
 			logf.FromContext(ctx).Info("Ignored invalid max-trashed-volumes annotation on Namespace",
-				"namespace", ns.Name,
+				"claimNamespace", ns.Name,
 				"annotation", trash.AnnotationMaxTrashedVolumes,
 				"value", raw,
 				"error", err.Error())
@@ -596,7 +704,7 @@ func (r *TrashReconciler) resolveNamespaceQuota(
 		if err != nil {
 			metrics.RecordOperation(metrics.OpQuota, metrics.ResultInvalid)
 			logf.FromContext(ctx).Info("Ignored invalid max-trashed-bytes annotation on Namespace",
-				"namespace", ns.Name,
+				"claimNamespace", ns.Name,
 				"annotation", trash.AnnotationMaxTrashedBytes,
 				"value", raw,
 				"error", err.Error())
@@ -760,6 +868,7 @@ func reclaimPVPatch(reclaimPolicy corev1.PersistentVolumeReclaimPolicy) pvMergeP
 			kvDelete(trash.AnnotationTrashedVolumeUID),
 			kvDelete(trash.AnnotationClaimUID),
 			kvDelete(trash.AnnotationNamespaceUID),
+			kvDelete(trash.AnnotationPurging),
 		},
 		reclaimPolicy: reclaimPolicy,
 	}
@@ -780,7 +889,7 @@ func (r *TrashReconciler) skipIntakeOnQuotaExceeded(
 		return err
 	}
 	if r.quotaTracker.attached.Load() {
-		r.quotaTracker.recordRemoved(pv.Name)
+		r.quotaTracker.recordRemoved(pv.Name, updatedPV.ResourceVersion, false)
 	}
 
 	metrics.RecordOperation(metrics.OpQuota, metrics.ResultExceeded)
@@ -794,14 +903,59 @@ func (r *TrashReconciler) skipIntakeOnQuotaExceeded(
 		"Skipped trash intake for PersistentVolume %s because namespace %s quota would be exceeded (volumes=%d/%d, bytes=%d/%d); restored reclaim policy %s",
 		pv.Name, pv.Spec.ClaimRef.Namespace, currentCount, maxVolumes, currentBytes, maxBytes, reclaimPolicy)
 	logf.FromContext(ctx).Info("Skipped trash intake for PersistentVolume due to namespace quota",
-		"name", pv.Name,
-		"namespace", pv.Spec.ClaimRef.Namespace,
+		"claimNamespace", pv.Spec.ClaimRef.Namespace,
 		"currentVolumes", currentCount,
 		"maxVolumes", maxVolumes,
 		"currentBytes", currentBytes,
 		"maxBytes", maxBytes,
 		"reclaimPolicy", reclaimPolicy)
 	return nil
+}
+
+func isActiveTrashedNamespacePV(item *corev1.PersistentVolume, excludePV string) bool {
+	return item.Name != excludePV &&
+		item.DeletionTimestamp.IsZero() &&
+		item.Status.Phase != corev1.VolumeBound &&
+		trash.IsManaged(item.Labels) &&
+		trash.IsTrashed(item.Labels)
+}
+
+func (r *TrashReconciler) loadEvictionPool(
+	ctx context.Context,
+	nsName, incomingPV string,
+	currentCount int,
+	currentBytes, incomingBytes int64,
+	maxVolumes int,
+	maxBytes int64,
+) ([]*corev1.PersistentVolume, int, int64, bool, error) {
+	nsPVs, err := lookupPVsByIndex(ctx, r.pvIndexer, r.Client, IndexPVByTrashedNamespace, nsName)
+	if err != nil {
+		return nil, currentCount, currentBytes, false, err
+	}
+	if !r.quotaTracker.attached.Load() {
+		return nsPVs, currentCount, currentBytes, false, nil
+	}
+	indexedSet := make(map[string]struct{}, len(nsPVs))
+	for _, item := range nsPVs {
+		if isActiveTrashedNamespacePV(item, incomingPV) {
+			indexedSet[item.Name] = struct{}{}
+		}
+	}
+	if len(indexedSet) < currentCount {
+		var hasInFlightLag bool
+		currentCount, currentBytes, hasInFlightLag = r.quotaTracker.reconcileNamespaceWithIndexed(nsName, incomingPV, indexedSet, r.now())
+		if !quotaExceeded(currentCount, currentBytes, incomingBytes, maxVolumes, maxBytes) {
+			return nsPVs, currentCount, currentBytes, true, nil
+		}
+		if hasInFlightLag && len(indexedSet) < currentCount {
+			return nil, currentCount, currentBytes, false, apierrors.NewConflict(
+				schema.GroupResource{Resource: "persistentvolumes"},
+				incomingPV,
+				fmt.Errorf("trashed PV cache for namespace %s awaiting in-flight intake (%d < %d)", nsName, len(indexedSet), currentCount),
+			)
+		}
+	}
+	return nsPVs, currentCount, currentBytes, false, nil
 }
 
 func (r *TrashReconciler) enforceNamespaceQuota(
@@ -835,7 +989,7 @@ func (r *TrashReconciler) enforceNamespaceQuota(
 			return false, err
 		}
 		for _, item := range nsPVs {
-			if item.Name == pv.Name || !item.DeletionTimestamp.IsZero() || !trash.IsManaged(item.Labels) || !trash.IsTrashed(item.Labels) {
+			if !isActiveTrashedNamespacePV(item, pv.Name) {
 				continue
 			}
 			currentCount++
@@ -852,22 +1006,11 @@ func (r *TrashReconciler) enforceNamespaceQuota(
 	}
 	if policy == trash.QuotaPolicyEvictOldest && !quotaExceeded(0, 0, incomingBytes, maxVolumes, maxBytes) {
 		if nsPVs == nil {
+			var fits bool
 			var err error
-			nsPVs, err = lookupPVsByIndex(ctx, r.pvIndexer, r.Client, IndexPVByTrashedNamespace, nsName)
-			if err != nil {
+			nsPVs, currentCount, currentBytes, fits, err = r.loadEvictionPool(ctx, nsName, pv.Name, currentCount, currentBytes, incomingBytes, maxVolumes, maxBytes)
+			if err != nil || fits {
 				return false, err
-			}
-			if r.quotaTracker.attached.Load() {
-				indexedCount := 0
-				for _, item := range nsPVs {
-					if item.Name != pv.Name && item.DeletionTimestamp.IsZero() && trash.IsManaged(item.Labels) && trash.IsTrashed(item.Labels) {
-						indexedCount++
-					}
-				}
-				if indexedCount < currentCount {
-					return false, apierrors.NewConflict(schema.GroupResource{Resource: "persistentvolumes"}, pv.Name,
-						fmt.Errorf("trashed PV cache for namespace %s lagging behind quota tracker (%d < %d)", nsName, indexedCount, currentCount))
-				}
 			}
 		}
 		victims, ok, err := r.selectEvictionVictims(ctx, nsPVs, pv.Name, ns, currentCount, currentBytes, incomingBytes, maxVolumes, maxBytes)
@@ -903,15 +1046,23 @@ func (r *TrashReconciler) intakeAndEnsureView(
 	if err != nil {
 		return nil, nil, nil, false, err
 	}
+	if ns == nil && r.APIReader != nil && pv.Annotations[trash.AnnotationNamespaceUID] != "" {
+		ns, err = getNamespaceMeta(ctx, r.APIReader, pv.Spec.ClaimRef.Namespace)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+	}
 
 	needsIntake := !trash.IsTrashed(pv.Labels)
 	needsView := pv.Annotations[trash.AnnotationTrashedVolume] == ""
 
 	if needsIntake {
 		maxVolumes, maxBytes := r.resolveNamespaceQuota(ctx, pv, ns)
-		if maxVolumes > 0 || maxBytes > 0 {
+		if maxVolumes > 0 || maxBytes > 0 || r.quotaTracker.attached.Load() {
 			unlock := r.lockNamespace(pv.Spec.ClaimRef.Namespace)
 			defer unlock()
+		}
+		if maxVolumes > 0 || maxBytes > 0 {
 			reclaimed, err := r.enforceNamespaceQuota(ctx, pv, ns, maxVolumes, maxBytes)
 			if err != nil {
 				return nil, nil, nil, false, err
@@ -967,7 +1118,7 @@ func (r *TrashReconciler) intakeAndEnsureView(
 	}
 	if needsIntake {
 		if r.quotaTracker.attached.Load() {
-			r.quotaTracker.recordTrashed(pv.Name, pv.Spec.ClaimRef.Namespace, trash.PVStorageBytes(pv))
+			r.quotaTracker.recordTrashed(pv.Name, pv.Spec.ClaimRef.Namespace, trash.PVStorageBytes(pv), updatedPV.ResourceVersion, r.now())
 		}
 		metrics.RecordOperation(metrics.OpTrash, metrics.ResultSuccess)
 		regarding := client.Object(updatedPV)
@@ -979,8 +1130,7 @@ func (r *TrashReconciler) intakeAndEnsureView(
 		recordEvent(r.Recorder, regarding, related, corev1.EventTypeNormal, eventReasonTrashed, eventActionTrash,
 			"Moved PersistentVolume %s into trash until %s", pv.Name, trash.FormatTime(expireAt))
 		log.Info("Moved Released PersistentVolume into trash",
-			"name", pv.Name,
-			"namespace", pv.Spec.ClaimRef.Namespace,
+			"claimNamespace", pv.Spec.ClaimRef.Namespace,
 			"claim", pv.Spec.ClaimRef.Name,
 			"expireAt", trash.FormatTime(expireAt))
 	}
@@ -1038,19 +1188,19 @@ func (r *TrashReconciler) ensureViewObject(
 	}
 	if !ns.DeletionTimestamp.IsZero() {
 		log.Info("Skipped TrashedVolume for PersistentVolume in terminating namespace",
-			"name", tvName, "namespace", ns.Name, "volume", pv.Name)
+			"trashedVolume", tvName, "claimNamespace", ns.Name)
 		return nil, tvName, trash.AbandonedTrashedVolumeUID, false, nil
 	}
 	if ns.UID == "" || string(ns.UID) != pv.Annotations[trash.AnnotationNamespaceUID] {
 		log.Info("Skipped TrashedVolume for PersistentVolume from another namespace incarnation",
-			"name", tvName, "namespace", ns.Name, "volume", pv.Name)
+			"trashedVolume", tvName, "claimNamespace", ns.Name)
 		return nil, tvName, trash.AbandonedTrashedVolumeUID, false, nil
 	}
 
 	candidate := buildTrashedVolume(pv, tvName, trashedAt, expireAt)
 	createErr := r.Create(ctx, candidate)
 	if createErr == nil {
-		log.Info("Created TrashedVolume for PersistentVolume", "name", tvName, "namespace", candidate.Namespace, "volume", pv.Name)
+		log.Info("Created TrashedVolume for PersistentVolume", "trashedVolume", tvName, "claimNamespace", candidate.Namespace)
 		return candidate, tvName, string(candidate.UID), true, nil
 	}
 	if apierrors.IsAlreadyExists(createErr) {
@@ -1070,7 +1220,7 @@ func (r *TrashReconciler) ensureViewObject(
 		metrics.RecordOperation(metrics.OpRestore, metrics.ResultInvalid)
 		recordEvent(r.Recorder, existing, pv, corev1.EventTypeWarning, eventReasonRestoreInvalid, eventActionRestore,
 			"Rejected pre-existing conflicting TrashedVolume %s for PersistentVolume %s", tvName, pv.Name)
-		log.Info("Blocked conflicting pre-existing TrashedVolume", "name", tvName, "namespace", existing.Namespace, "volume", pv.Name)
+		log.Info("Blocked conflicting pre-existing TrashedVolume", "trashedVolume", tvName, "claimNamespace", existing.Namespace)
 		return nil, tvName, trash.AbandonedTrashedVolumeUID, false, nil
 	}
 	if apierrors.IsNotFound(createErr) || apierrors.IsForbidden(createErr) {
@@ -1221,7 +1371,7 @@ func (r *TrashReconciler) validateTrashedVolume(
 			metrics.RecordOperation(op, metrics.ResultInvalid)
 			recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, reason, action, "%s", msg)
 			logf.FromContext(ctx).Info("Rejected action for invalid TrashedVolume",
-				"name", tv.Name, "namespace", tv.Namespace, "volume", pv.Name, "action", action)
+				"trashedVolume", tv.Name, "claimNamespace", tv.Namespace, "action", action)
 		}
 		// Best-effort status feedback on unowned TV; never block PV lifecycle on error.
 		// Only write status once per phase transition (or when ObservedGeneration is unset)
@@ -1313,7 +1463,7 @@ func (r *TrashReconciler) postponeRestoreConflict(
 	if first {
 		metrics.RecordOperation(metrics.OpRestore, metrics.ResultConflict)
 		recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonRestoreConflict, eventActionRestore, "%s", msg)
-		kvs := append([]any{"name", tv.Name, "namespace", tv.Namespace, "target", target}, extraKV...)
+		kvs := append([]any{"trashedVolume", tv.Name, "claimNamespace", tv.Namespace, "targetClaim", target}, extraKV...)
 		logf.FromContext(ctx).Info(logMsg, kvs...)
 	}
 	if err := r.syncStatus(ctx, tv, desiredStatus{
@@ -1375,7 +1525,7 @@ func (r *TrashReconciler) createRestoredClaim(
 	metrics.RecordOperation(metrics.OpRestore, metrics.ResultStarted)
 	recordEvent(r.Recorder, tv, pv, corev1.EventTypeNormal, eventReasonRestoring, eventActionRestore,
 		"Created restored PersistentVolumeClaim %s for PersistentVolume %s", target, pv.Name)
-	logf.FromContext(ctx).Info("Created restored PersistentVolumeClaim", "name", target, "namespace", tv.Namespace, "volume", pv.Name)
+	logf.FromContext(ctx).Info("Created restored PersistentVolumeClaim", "claim", target, "claimNamespace", tv.Namespace)
 	return pvc.UID, ctrl.Result{}, false, nil
 }
 
@@ -1454,7 +1604,7 @@ func (r *TrashReconciler) executeRestore(ctx context.Context, pv *corev1.Persist
 			return ctrl.Result{}, err
 		}
 		log.Info("Aligned PersistentVolume claimRef for restoration",
-			"name", pv.Name, "namespace", tv.Namespace, "target", target, "claimUID", restoredUID)
+			"claimNamespace", tv.Namespace, "targetClaim", target, "claimUID", restoredUID)
 	}
 
 	msg := fmt.Sprintf("Waiting for PersistentVolumeClaim %s to bind", target)
@@ -1470,7 +1620,7 @@ func (r *TrashReconciler) executeRestore(ctx context.Context, pv *corev1.Persist
 		return ctrl.Result{}, err
 	}
 
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: restorableBindPollInterval}, nil
 }
 
 func (r *TrashReconciler) failRestoreInvalid(
@@ -1485,7 +1635,7 @@ func (r *TrashReconciler) failRestoreInvalid(
 		metrics.RecordOperation(metrics.OpRestore, metrics.ResultInvalid)
 		recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonRestoreInvalid, eventActionRestore, "%s", msg)
 		logf.FromContext(ctx).Info("Rejected restoration due to invalid restore specification",
-			"name", tv.Name, "namespace", tv.Namespace, "volume", pv.Name, "reason", msg)
+			"trashedVolume", tv.Name, "claimNamespace", tv.Namespace, "reason", msg)
 	}
 	return r.syncStatus(ctx, tv, desiredStatus{
 		phase:            voltrashv1alpha1.TrashedVolumePhaseRestoreInvalid,
@@ -1509,7 +1659,7 @@ func (r *TrashReconciler) reconcilePurge(
 	nsLoaded bool,
 ) (ctrl.Result, error) {
 	if pv.Status.Phase != corev1.VolumeReleased {
-		logf.FromContext(ctx).Info("Skipped purge for non-Released PersistentVolume", "name", pv.Name, "phase", pv.Status.Phase)
+		logf.FromContext(ctx).Info("Skipped purge for non-Released PersistentVolume", "phase", pv.Status.Phase)
 		return ctrl.Result{}, nil
 	}
 	if !r.AllowPurge {
@@ -1517,7 +1667,7 @@ func (r *TrashReconciler) reconcilePurge(
 			metrics.RecordOperation(metrics.OpPurge, metrics.ResultDisabled)
 			recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonPurgeDisabled, eventActionPurge, "%s", msgPurgeDisabledGlobal)
 			logf.FromContext(ctx).Info("Rejected purge because immediate purge is disabled",
-				"name", tv.Name, "namespace", tv.Namespace, "volume", pv.Name)
+				"trashedVolume", tv.Name, "claimNamespace", tv.Namespace)
 		}
 		return r.reconcileExpiry(ctx, pv, tv, ns, nsLoaded, msgPurgeDisabledGlobal)
 	}
@@ -1537,10 +1687,9 @@ func (r *TrashReconciler) reconcilePurge(
 			if tv.Status.Phase != voltrashv1alpha1.TrashedVolumePhasePurgeDisabled || tv.Status.Message != msg {
 				metrics.RecordOperation(metrics.OpPurge, metrics.ResultDisabled)
 				logf.FromContext(ctx).Info("Ignored invalid allow-purge annotation on Namespace; treating purge as disabled",
-					"namespace", ns.Name,
+					"claimNamespace", ns.Name,
 					"annotation", trash.AnnotationAllowPurge,
-					"value", raw,
-					"volume", pv.Name)
+					"value", raw)
 				recordEvent(r.Recorder, ns, pv, corev1.EventTypeWarning, eventReasonInvalidAllowPurge, eventActionPurge,
 					"Invalid annotation %s=%q on Namespace; treating immediate purge as disabled",
 					trash.AnnotationAllowPurge, raw)
@@ -1554,18 +1703,22 @@ func (r *TrashReconciler) reconcilePurge(
 				metrics.RecordOperation(metrics.OpPurge, metrics.ResultDisabled)
 				recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonPurgeDisabled, eventActionPurge, "%s", msg)
 				logf.FromContext(ctx).Info("Rejected purge because immediate purge is disabled for Namespace",
-					"name", tv.Name, "namespace", tv.Namespace, "volume", pv.Name)
+					"trashedVolume", tv.Name, "claimNamespace", tv.Namespace)
 			}
 			return r.reconcileExpiry(ctx, pv, tv, ns, nsLoaded, msg)
 		}
 	}
 
-	// Persist immediate expiry on the PV before deleting TrashedVolume so a crash
-	// or conflict after deleting the view still completes reclamation immediately.
+	// Persist immediate expiry and purging intent on the PV before deleting
+	// TrashedVolume so a crash or conflict after deleting the view still completes
+	// reclamation immediately (even when --pause-expiry=true is enabled).
 	now := r.now().UTC().Truncate(time.Second)
-	if curExpire, ok := trash.ExpireAtFrom(pv.Annotations); !ok || curExpire.After(now) {
+	if curExpire, ok := trash.ExpireAtFrom(pv.Annotations); !ok || curExpire.After(now) || pv.Annotations[trash.AnnotationPurging] != trash.ValueTrue {
 		updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, pvMergePatch{
-			annotations: []kvPatch{kvSet(trash.AnnotationExpireAt, trash.FormatTime(now))},
+			annotations: []kvPatch{
+				kvSet(trash.AnnotationExpireAt, trash.FormatTime(now)),
+				kvSet(trash.AnnotationPurging, trash.ValueTrue),
+			},
 		})
 		if err != nil {
 			return ctrl.Result{}, err
@@ -1598,7 +1751,7 @@ func (r *TrashReconciler) releaseAbandonedRestore(ctx context.Context, pv *corev
 		return nil, err
 	}
 	logf.FromContext(ctx).Info("Released PersistentVolume of abandoned restoration",
-		"name", pv.Name, "namespace", pv.Spec.ClaimRef.Namespace, "claim", pv.Spec.ClaimRef.Name)
+		"claimNamespace", pv.Spec.ClaimRef.Namespace, "claim", pv.Spec.ClaimRef.Name)
 	return updatedPV, nil
 }
 
@@ -1637,7 +1790,7 @@ func (r *TrashReconciler) deleteStaleRestoredClaim(
 	}
 	if deleted {
 		logf.FromContext(ctx).Info("Deleted stale restored PersistentVolumeClaim",
-			"name", prev.Name, "namespace", prev.Namespace, "target", target)
+			"staleClaim", prev.Name, "claimNamespace", prev.Namespace, "targetClaim", target)
 	}
 	return false, nil
 }
@@ -1710,7 +1863,13 @@ func buildRestoredPVC(pv *corev1.PersistentVolume, tv *voltrashv1alpha1.TrashedV
 func (r *TrashReconciler) finishRestore(ctx context.Context, pv *corev1.PersistentVolume) error {
 	log := logf.FromContext(ctx)
 
-	tv, err := r.getTrashedVolume(ctx, r.Client, pv)
+	var tv *voltrashv1alpha1.TrashedVolume
+	var err error
+	if hasRealTrashedVolume(pv.Annotations) {
+		tv, err = r.lookupTrashedVolumeWithFallback(ctx, pv)
+	} else {
+		tv, err = r.getTrashedVolume(ctx, r.Client, pv)
+	}
 	if err != nil {
 		return err
 	}
@@ -1734,6 +1893,7 @@ func (r *TrashReconciler) finishRestore(ctx context.Context, pv *corev1.Persiste
 			kvDelete(trash.AnnotationTrashedVolume),
 			kvDelete(trash.AnnotationTrashedVolumeUID),
 			kvDelete(trash.AnnotationClaimUID),
+			kvDelete(trash.AnnotationPurging),
 		},
 	}
 	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, patch)
@@ -1741,12 +1901,12 @@ func (r *TrashReconciler) finishRestore(ctx context.Context, pv *corev1.Persiste
 		return err
 	}
 	if r.quotaTracker.attached.Load() {
-		r.quotaTracker.recordRemoved(pv.Name)
+		r.quotaTracker.recordRemoved(pv.Name, updatedPV.ResourceVersion, false)
 	}
 	metrics.RecordOperation(metrics.OpRestore, metrics.ResultSuccess)
 	recordEvent(r.Recorder, updatedPV, nil, corev1.EventTypeNormal, eventReasonRestored, eventActionRestore,
 		"Completed restoration of PersistentVolume %s", pv.Name)
-	log.Info("Completed restoration of PersistentVolume", "name", pv.Name)
+	log.Info("Completed restoration of PersistentVolume")
 	return nil
 }
 
@@ -1795,7 +1955,7 @@ func (r *TrashReconciler) reconcileExtend(
 				metrics.RecordOperation(metrics.OpExtend, metrics.ResultRejected)
 				recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonExtendRejected, eventActionExtend, "%s", msg)
 				logf.FromContext(ctx).Info("Rejected retention extension for PersistentVolume",
-					"name", pv.Name, "namespace", tv.Namespace, "trashedVolume", tv.Name,
+					"claimNamespace", tv.Namespace, "trashedVolume", tv.Name,
 					"requested", trash.FormatTime(requested), "maxDeadline", trash.FormatTime(maxDeadline))
 			}
 			return pv, current, &metav1.Condition{
@@ -1819,7 +1979,7 @@ func (r *TrashReconciler) reconcileExtend(
 	recordEvent(r.Recorder, tv, updatedPV, corev1.EventTypeNormal, eventReasonRetentionExtended, eventActionExtend,
 		"Extended expiration of PersistentVolume %s to %s", pv.Name, trash.FormatTime(requested))
 	logf.FromContext(ctx).Info("Extended expiration of PersistentVolume",
-		"name", pv.Name, "namespace", tv.Namespace, "trashedVolume", tv.Name, "expireAt", trash.FormatTime(requested))
+		"claimNamespace", tv.Namespace, "trashedVolume", tv.Name, "expireAt", trash.FormatTime(requested))
 
 	return updatedPV, requested, &metav1.Condition{
 		Type:    voltrashv1alpha1.ConditionTypeRetentionExtended,
@@ -1839,7 +1999,7 @@ func (r *TrashReconciler) reconcileExpiry(
 ) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	if pv.Status.Phase != corev1.VolumeReleased {
-		log.Info("Skipped expiry for non-Released PersistentVolume", "name", pv.Name, "phase", pv.Status.Phase)
+		log.Info("Skipped expiry for non-Released PersistentVolume", "phase", pv.Status.Phase)
 		return ctrl.Result{}, nil
 	}
 
@@ -2042,14 +2202,13 @@ func (r *TrashReconciler) reclaimPVWithResult(
 		return err
 	}
 	if r.quotaTracker.attached.Load() {
-		r.quotaTracker.recordRemoved(pv.Name)
+		r.quotaTracker.recordRemoved(pv.Name, updatedPV.ResourceVersion, false)
 	}
 
 	metrics.RecordOperation(metricOp, metricResult)
 	recordEvent(r.Recorder, updatedPV, nil, corev1.EventTypeNormal, eventReason, eventAction,
 		"Released PersistentVolume %s for reclamation with policy %s", pv.Name, reclaimPolicy)
 	logf.FromContext(ctx).Info("Released PersistentVolume for reclamation",
-		"name", pv.Name,
 		"reason", eventReason,
 		"reclaimPolicy", reclaimPolicy)
 	return nil
@@ -2309,7 +2468,8 @@ func trashPVChanged(oldPV, newPV *corev1.PersistentVolume) bool {
 		oldPV.Annotations[trash.AnnotationTrashedVolume] != newPV.Annotations[trash.AnnotationTrashedVolume] ||
 		oldPV.Annotations[trash.AnnotationTrashedVolumeUID] != newPV.Annotations[trash.AnnotationTrashedVolumeUID] ||
 		oldPV.Annotations[trash.AnnotationNamespaceUID] != newPV.Annotations[trash.AnnotationNamespaceUID] ||
-		oldPV.Annotations[trash.AnnotationClaimUID] != newPV.Annotations[trash.AnnotationClaimUID]
+		oldPV.Annotations[trash.AnnotationClaimUID] != newPV.Annotations[trash.AnnotationClaimUID] ||
+		oldPV.Annotations[trash.AnnotationPurging] != newPV.Annotations[trash.AnnotationPurging]
 }
 
 func tvSpecChanged(oldTV, newTV *voltrashv1alpha1.TrashedVolume) bool {

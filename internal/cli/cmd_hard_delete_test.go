@@ -269,4 +269,36 @@ func TestHardDelete(t *testing.T) {
 			t.Fatal("expected PVC NOT to be labeled trash=skip when confirmation was rejected")
 		}
 	})
+
+	t.Run("pending-pvc-referencing-unrelated-pv-does-not-wait-on-other-pv-and-locks-rv", func(t *testing.T) {
+		otherPVC := makeBoundPVC("demo", "owner-0", "pv-shared", "uid-owner")
+		otherPV := makeBoundPV(otherPVC, true, corev1.PersistentVolumeReclaimRetain)
+		pendingPVC := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       "demo",
+				Name:            "pending-spoof",
+				UID:             "uid-pending-spoof",
+				ResourceVersion: "88",
+			},
+			Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-shared"},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
+		}
+
+		var capturedRV string
+		hooks := fakeHooks{
+			deletePVC: func(_, _ string, opts metav1.DeleteOptions) error {
+				if opts.Preconditions != nil && opts.Preconditions.ResourceVersion != nil {
+					capturedRV = *opts.Preconditions.ResourceVersion
+				}
+				return nil
+			},
+		}
+		h := newTestHarness(t, "demo", hooks, otherPVC, otherPV, pendingPVC)
+		if err := h.app.Run(context.Background(), []string{"hard-delete", "pending-spoof", "-y", "--timeout", "50ms"}); err != nil {
+			t.Fatalf("hard-delete pending PVC referencing another claim's PV error = %v", err)
+		}
+		if capturedRV != "88" {
+			t.Fatalf("expected ResourceVersion precondition '88', got %q", capturedRV)
+		}
+	})
 }

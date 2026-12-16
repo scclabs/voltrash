@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
@@ -160,46 +161,28 @@ func (r *ProtectReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 }
 
 func (r *ProtectReconciler) reconcile(ctx context.Context, req ctrl.Request) error {
-	pendingSkip, hasPendingSkip := r.popSkipVerify(req.Name)
-
 	pv := &corev1.PersistentVolume{}
 	if err := r.Get(ctx, req.NamespacedName, pv); err != nil {
-		return client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			r.popSkipVerify(req.Name)
+			return nil
+		}
+		return err
 	}
+	pendingSkip, hasPendingSkip := r.popSkipVerify(req.Name)
 	if !isBoundNonTrashedPV(pv) {
 		return nil
 	}
 
 	ref := pv.Spec.ClaimRef
-	// If this reconcile was triggered by a trash=skip PVC leaving the filtered
-	// cache, verify via a single metadata-only APIReader lookup whether the PVC
-	// is still live with the skip label removed (re-protect) vs deleted/terminating
-	// (leave unmanaged so hard-delete / skip deletion never gets re-protected).
-	if hasPendingSkip && pendingSkip.namespace == ref.Namespace && pendingSkip.claimName == ref.Name && pendingSkip.claimUID == ref.UID {
-		live := newPVCMeta()
-		err := apiReaderOrClient(r.APIReader, r.Client).Get(ctx, types.NamespacedName{
-			Namespace: ref.Namespace,
-			Name:      ref.Name,
-		}, live)
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			// Re-record verification on transient API error so retry performs it.
-			r.enqueueSkipVerify(pv.Name, pendingSkip)
-			return err
-		}
-		if live.UID != ref.UID || !live.DeletionTimestamp.IsZero() || trash.IsSkipped(live.Labels) {
-			return nil
-		}
+	pvcVerifiedLive, done, err := r.resolvePendingSkipClaim(ctx, pv, pendingSkip, hasPendingSkip)
+	if err != nil || done {
+		return err
 	}
 
-	ns := newNamespaceMeta()
-	if err := r.Get(ctx, types.NamespacedName{Name: ref.Namespace}, ns); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if !ns.DeletionTimestamp.IsZero() || ns.UID == "" {
-		return nil
+	ns, err := r.getActiveNamespaceMeta(ctx, ref.Namespace)
+	if err != nil || ns == nil {
+		return err
 	}
 
 	skipped := r.isStorageClassFiltered(pv.Spec.StorageClassName) || r.isNamespaceSkipped(ns)
@@ -213,20 +196,11 @@ func (r *ProtectReconciler) reconcile(ctx context.Context, req ctrl.Request) err
 			skipped = trash.IsSkipped(sc.Labels)
 		}
 	}
-	if !skipped {
-		pvc := &corev1.PersistentVolumeClaim{}
-		err := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, pvc)
-		if err != nil && !apierrors.IsNotFound(err) {
+	if !skipped && !pvcVerifiedLive {
+		var stop bool
+		skipped, stop, err = r.checkClaimSkipState(ctx, pv, ref)
+		if err != nil || stop {
 			return err
-		}
-		if err == nil && pvc.UID == ref.UID {
-			if !pvc.DeletionTimestamp.IsZero() {
-				// Leave terminating claims unchanged so an opted-out claim stays
-				// unmanaged while waiting on pvc-protection and an already
-				// protected claim is not unexpectedly unmanaged mid-deletion.
-				return nil
-			}
-			skipped = trash.IsSkipped(pvc.Labels)
 		}
 	}
 
@@ -237,6 +211,104 @@ func (r *ProtectReconciler) reconcile(ctx context.Context, req ctrl.Request) err
 		return r.managePV(ctx, pv, ns.UID)
 	}
 	return nil
+}
+
+// resolvePendingSkipClaim verifies via a single metadata-only APIReader lookup
+// whether a trash=skip PVC that left the filtered cache is still live with the
+// skip label removed (re-protect), re-labeled with skip (unmanage), or
+// deleted/terminating (leave unmanaged).
+func (r *ProtectReconciler) resolvePendingSkipClaim(
+	ctx context.Context,
+	pv *corev1.PersistentVolume,
+	pendingSkip pendingSkipVerify,
+	hasPendingSkip bool,
+) (verifiedLive, done bool, err error) {
+	ref := pv.Spec.ClaimRef
+	if !hasPendingSkip || pendingSkip.namespace != ref.Namespace || pendingSkip.claimName != ref.Name || pendingSkip.claimUID != ref.UID {
+		return false, false, nil
+	}
+	live := newPVCMeta()
+	err = apiReaderOrClient(r.APIReader, r.Client).Get(ctx, types.NamespacedName{
+		Namespace: ref.Namespace,
+		Name:      ref.Name,
+	}, live)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, true, nil
+		}
+		// Re-record verification on transient API error so retry performs it.
+		r.enqueueSkipVerify(pv.Name, pendingSkip)
+		return false, true, err
+	}
+	if live.UID != ref.UID || !live.DeletionTimestamp.IsZero() {
+		return false, true, nil
+	}
+	if trash.IsSkipped(live.Labels) {
+		return false, true, r.unmanagePV(ctx, pv)
+	}
+	return true, false, nil
+}
+
+func (r *ProtectReconciler) getActiveNamespaceMeta(ctx context.Context, name string) (*metav1.PartialObjectMetadata, error) {
+	ns := newNamespaceMeta()
+	if err := r.Get(ctx, types.NamespacedName{Name: name}, ns); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return nil, err
+		}
+		if r.APIReader == nil {
+			return nil, nil
+		}
+		if liveErr := r.APIReader.Get(ctx, types.NamespacedName{Name: name}, ns); liveErr != nil {
+			if apierrors.IsNotFound(liveErr) {
+				return nil, nil
+			}
+			return nil, liveErr
+		}
+	}
+	if !ns.DeletionTimestamp.IsZero() || ns.UID == "" {
+		return nil, nil
+	}
+	return ns, nil
+}
+
+func (r *ProtectReconciler) checkClaimSkipState(
+	ctx context.Context,
+	pv *corev1.PersistentVolume,
+	ref *corev1.ObjectReference,
+) (skipped, stop bool, err error) {
+	pvc := &corev1.PersistentVolumeClaim{}
+	getErr := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, pvc)
+	if getErr != nil && !apierrors.IsNotFound(getErr) {
+		return false, true, getErr
+	}
+	switch {
+	case getErr == nil && pvc.UID == ref.UID:
+		if !pvc.DeletionTimestamp.IsZero() {
+			// Leave terminating claims unchanged so an opted-out claim stays
+			// unmanaged while waiting on pvc-protection and an already
+			// protected claim is not unexpectedly unmanaged mid-deletion.
+			return false, true, nil
+		}
+		return trash.IsSkipped(pvc.Labels), false, nil
+	case apierrors.IsNotFound(getErr) && !trash.IsManaged(pv.Labels) && r.APIReader != nil:
+		// Before protecting a brand-new PV for the first time, confirm via a
+		// metadata-only read that the claim still exists and was not concurrently
+		// skipped or hard-deleted before the filtered PVC cache observed it.
+		live := newPVCMeta()
+		liveErr := r.APIReader.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, live)
+		if liveErr != nil {
+			if apierrors.IsNotFound(liveErr) {
+				return false, true, nil
+			}
+			return false, true, liveErr
+		}
+		if live.UID != ref.UID || !live.DeletionTimestamp.IsZero() {
+			return false, true, nil
+		}
+		return trash.IsSkipped(live.Labels), false, nil
+	default:
+		return false, false, nil
+	}
 }
 
 // managePV switches a Delete PV to Retain and records the namespace UID of its
@@ -275,7 +347,7 @@ func (r *ProtectReconciler) managePV(ctx context.Context, pv *corev1.PersistentV
 			"Protected PersistentVolume with Retain reclaim policy for claim %s/%s",
 			pv.Spec.ClaimRef.Namespace, pv.Spec.ClaimRef.Name)
 		logf.FromContext(ctx).Info("Protected PersistentVolume",
-			"name", pv.Name, "claim", pv.Spec.ClaimRef.Name, "namespace", pv.Spec.ClaimRef.Namespace)
+			"claim", pv.Spec.ClaimRef.Name, "claimNamespace", pv.Spec.ClaimRef.Namespace)
 	}
 	return nil
 }
@@ -301,7 +373,7 @@ func (r *ProtectReconciler) unmanagePV(ctx context.Context, pv *corev1.Persisten
 	recordEvent(r.Recorder, updatedPV, nil, corev1.EventTypeNormal, eventReasonUnprotected, eventActionUnprotect,
 		"Removed trash protection and restored reclaim policy %s", restoredPolicy)
 	logf.FromContext(ctx).Info("Removed trash protection from PersistentVolume",
-		"name", pv.Name, "claim", pv.Spec.ClaimRef.Name, "namespace", pv.Spec.ClaimRef.Namespace)
+		"claim", pv.Spec.ClaimRef.Name, "claimNamespace", pv.Spec.ClaimRef.Namespace)
 	return nil
 }
 
@@ -537,7 +609,7 @@ func (r *ProtectReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	nsSkipPredicate := predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
-			return r.isNamespaceSkipped(e.Object)
+			return e.Object != nil && !r.isNamespaceExcluded(e.Object.GetName())
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			return e.ObjectOld.GetResourceVersion() != e.ObjectNew.GetResourceVersion() &&
