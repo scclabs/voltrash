@@ -68,17 +68,28 @@ type watchSub struct {
 	nameOnly string
 }
 
+type recordedWatchEvent struct {
+	rv     int64
+	evType watch.EventType
+	ns     string
+	name   string
+	obj    runtime.Object
+}
+
 type fakeClient struct {
-	mu       sync.RWMutex
-	rvSeq    int64
-	pvs      map[string]*corev1.PersistentVolume
-	pvcs     map[types.NamespacedName]*corev1.PersistentVolumeClaim
-	nss      map[string]*corev1.Namespace
-	tvs      map[types.NamespacedName]*voltrashv1alpha1.TrashedVolume
-	hooks    fakeHooks
-	pvWatch  []*watchSub
-	pvcWatch []*watchSub
-	tvWatch  []*watchSub
+	mu        sync.RWMutex
+	rvSeq     int64
+	pvs       map[string]*corev1.PersistentVolume
+	pvcs      map[types.NamespacedName]*corev1.PersistentVolumeClaim
+	nss       map[string]*corev1.Namespace
+	tvs       map[types.NamespacedName]*voltrashv1alpha1.TrashedVolume
+	hooks     fakeHooks
+	pvWatch   []*watchSub
+	pvcWatch  []*watchSub
+	tvWatch   []*watchSub
+	pvEvents  []recordedWatchEvent
+	pvcEvents []recordedWatchEvent
+	tvEvents  []recordedWatchEvent
 }
 
 func newFakeClient(hooks fakeHooks, objs ...runtime.Object) *fakeClient {
@@ -128,7 +139,15 @@ func (fc *fakeClient) nextRVLocked() string {
 	return strconv.FormatInt(fc.rvSeq, 10)
 }
 
-func (fc *fakeClient) broadcastLocked(subs []*watchSub, evType watch.EventType, ns, name string, obj runtime.Object) {
+func (fc *fakeClient) broadcastLocked(subs []*watchSub, history *[]recordedWatchEvent, evType watch.EventType, ns, name string, obj runtime.Object) {
+	cp := obj.DeepCopyObject()
+	*history = append(*history, recordedWatchEvent{
+		rv:     fc.rvSeq,
+		evType: evType,
+		ns:     ns,
+		name:   name,
+		obj:    cp,
+	})
 	for _, sub := range subs {
 		if sub.ns != "" && sub.ns != ns {
 			continue
@@ -137,9 +156,32 @@ func (fc *fakeClient) broadcastLocked(subs []*watchSub, evType watch.EventType, 
 			continue
 		}
 		if !sub.fw.IsStopped() {
-			sub.fw.Action(evType, obj.DeepCopyObject())
+			sub.fw.Action(evType, cp.DeepCopyObject())
 		}
 	}
+}
+
+func (fc *fakeClient) registerWatchLocked(subs *[]*watchSub, history []recordedWatchEvent, ns string, opts metav1.ListOptions) watch.Interface {
+	fw := watch.NewFakeWithChanSize(64, false)
+	nameOnly := parseNameFieldSelector(opts.FieldSelector)
+	if opts.ResourceVersion != "" {
+		if sinceRV, err := strconv.ParseInt(opts.ResourceVersion, 10, 64); err == nil {
+			for _, ev := range history {
+				if ev.rv <= sinceRV {
+					continue
+				}
+				if ns != "" && ev.ns != ns {
+					continue
+				}
+				if nameOnly != "" && ev.name != nameOnly {
+					continue
+				}
+				fw.Action(ev.evType, ev.obj.DeepCopyObject())
+			}
+		}
+	}
+	*subs = append(*subs, &watchSub{fw: fw, ns: ns, nameOnly: nameOnly})
+	return fw
 }
 
 func parseNameFieldSelector(raw string) string {
@@ -298,7 +340,7 @@ func (fc *fakeClient) PatchPV(_ context.Context, name string, patch []byte) (*co
 	}
 	updated.ResourceVersion = fc.nextRVLocked()
 	fc.pvs[name] = &updated
-	fc.broadcastLocked(fc.pvWatch, watch.Modified, "", name, &updated)
+	fc.broadcastLocked(fc.pvWatch, &fc.pvEvents, watch.Modified, "", name, &updated)
 	return updated.DeepCopy(), nil
 }
 
@@ -308,9 +350,7 @@ func (fc *fakeClient) WatchPV(_ context.Context, opts metav1.ListOptions) (watch
 	}
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	fw := watch.NewFakeWithChanSize(64, false)
-	fc.pvWatch = append(fc.pvWatch, &watchSub{fw: fw, nameOnly: parseNameFieldSelector(opts.FieldSelector)})
-	return fw, nil
+	return fc.registerWatchLocked(&fc.pvWatch, fc.pvEvents, "", opts), nil
 }
 
 func (fc *fakeClient) GetPVC(_ context.Context, ns, name string) (*corev1.PersistentVolumeClaim, error) {
@@ -342,7 +382,7 @@ func (fc *fakeClient) CreatePVC(_ context.Context, ns string, pvc *corev1.Persis
 		cp.UID = types.UID("uid-pvc-" + cp.ResourceVersion)
 	}
 	fc.pvcs[key] = cp
-	fc.broadcastLocked(fc.pvcWatch, watch.Added, ns, cp.Name, cp)
+	fc.broadcastLocked(fc.pvcWatch, &fc.pvcEvents, watch.Added, ns, cp.Name, cp)
 	return cp.DeepCopy(), nil
 }
 
@@ -365,7 +405,7 @@ func (fc *fakeClient) PatchPVC(_ context.Context, ns, name string, patch []byte)
 	}
 	updated.ResourceVersion = fc.nextRVLocked()
 	fc.pvcs[key] = &updated
-	fc.broadcastLocked(fc.pvcWatch, watch.Modified, ns, name, &updated)
+	fc.broadcastLocked(fc.pvcWatch, &fc.pvcEvents, watch.Modified, ns, name, &updated)
 	return updated.DeepCopy(), nil
 }
 
@@ -391,7 +431,8 @@ func (fc *fakeClient) DeletePVC(_ context.Context, ns, name string, opts metav1.
 		}
 	}
 	delete(fc.pvcs, key)
-	fc.broadcastLocked(fc.pvcWatch, watch.Deleted, ns, name, pvc)
+	fc.nextRVLocked()
+	fc.broadcastLocked(fc.pvcWatch, &fc.pvcEvents, watch.Deleted, ns, name, pvc)
 	return nil
 }
 
@@ -401,9 +442,7 @@ func (fc *fakeClient) WatchPVC(_ context.Context, ns string, opts metav1.ListOpt
 	}
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	fw := watch.NewFakeWithChanSize(64, false)
-	fc.pvcWatch = append(fc.pvcWatch, &watchSub{fw: fw, ns: ns, nameOnly: parseNameFieldSelector(opts.FieldSelector)})
-	return fw, nil
+	return fc.registerWatchLocked(&fc.pvcWatch, fc.pvcEvents, ns, opts), nil
 }
 
 func (fc *fakeClient) GetNamespace(_ context.Context, name string) (*corev1.Namespace, error) {
@@ -500,7 +539,7 @@ func (fc *fakeClient) PatchTrashedVolume(_ context.Context, ns, name string, pat
 	}
 	updated.ResourceVersion = fc.nextRVLocked()
 	fc.tvs[key] = &updated
-	fc.broadcastLocked(fc.tvWatch, watch.Modified, ns, name, &updated)
+	fc.broadcastLocked(fc.tvWatch, &fc.tvEvents, watch.Modified, ns, name, &updated)
 	return updated.DeepCopy(), nil
 }
 
@@ -521,7 +560,8 @@ func (fc *fakeClient) DeleteTrashedVolume(_ context.Context, ns, name string, op
 		}
 	}
 	delete(fc.tvs, key)
-	fc.broadcastLocked(fc.tvWatch, watch.Deleted, ns, name, tv)
+	fc.nextRVLocked()
+	fc.broadcastLocked(fc.tvWatch, &fc.tvEvents, watch.Deleted, ns, name, tv)
 	return nil
 }
 
@@ -531,9 +571,7 @@ func (fc *fakeClient) WatchTrashedVolumes(_ context.Context, ns string, opts met
 	}
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	fw := watch.NewFakeWithChanSize(64, false)
-	fc.tvWatch = append(fc.tvWatch, &watchSub{fw: fw, ns: ns, nameOnly: parseNameFieldSelector(opts.FieldSelector)})
-	return fw, nil
+	return fc.registerWatchLocked(&fc.tvWatch, fc.tvEvents, ns, opts), nil
 }
 
 // Test mutation helpers (simulate controller / kube-controller-manager state changes).
@@ -550,7 +588,7 @@ func (fc *fakeClient) mutateTV(ns, name string, fn func(*voltrashv1alpha1.Trashe
 	fn(cp)
 	cp.ResourceVersion = fc.nextRVLocked()
 	fc.tvs[key] = cp
-	fc.broadcastLocked(fc.tvWatch, watch.Modified, ns, name, cp)
+	fc.broadcastLocked(fc.tvWatch, &fc.tvEvents, watch.Modified, ns, name, cp)
 }
 
 func (fc *fakeClient) deleteTV(ns, name string) {
@@ -562,7 +600,8 @@ func (fc *fakeClient) deleteTV(ns, name string) {
 		return
 	}
 	delete(fc.tvs, key)
-	fc.broadcastLocked(fc.tvWatch, watch.Deleted, ns, name, tv)
+	fc.nextRVLocked()
+	fc.broadcastLocked(fc.tvWatch, &fc.tvEvents, watch.Deleted, ns, name, tv)
 }
 
 func (fc *fakeClient) mutatePV(name string, fn func(*corev1.PersistentVolume)) {
@@ -576,7 +615,7 @@ func (fc *fakeClient) mutatePV(name string, fn func(*corev1.PersistentVolume)) {
 	fn(cp)
 	cp.ResourceVersion = fc.nextRVLocked()
 	fc.pvs[name] = cp
-	fc.broadcastLocked(fc.pvWatch, watch.Modified, "", name, cp)
+	fc.broadcastLocked(fc.pvWatch, &fc.pvEvents, watch.Modified, "", name, cp)
 }
 
 func (fc *fakeClient) mutatePVC(ns, name string, fn func(*corev1.PersistentVolumeClaim)) {
@@ -591,7 +630,7 @@ func (fc *fakeClient) mutatePVC(ns, name string, fn func(*corev1.PersistentVolum
 	fn(cp)
 	cp.ResourceVersion = fc.nextRVLocked()
 	fc.pvcs[key] = cp
-	fc.broadcastLocked(fc.pvcWatch, watch.Modified, ns, name, cp)
+	fc.broadcastLocked(fc.pvcWatch, &fc.pvcEvents, watch.Modified, ns, name, cp)
 }
 
 type testHarness struct {
