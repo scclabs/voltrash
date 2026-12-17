@@ -156,6 +156,8 @@ jobs:
           # Guardrail negative checks
           ! helm template voltrash charts/voltrash --set replicas=2 --set leaderElection=false >/dev/null 2>&1
           ! helm template voltrash charts/voltrash --set metrics.port=8081 >/dev/null 2>&1
+          # Unauthenticated metrics (secure=false) must be paired with NetworkPolicy isolation.
+          ! helm template voltrash charts/voltrash --set metrics.secure=false >/dev/null 2>&1
           ! helm template voltrash charts/voltrash --set replicas=1 --set podDisruptionBudget.enabled=true >/dev/null 2>&1
           ! helm template voltrash charts/voltrash --set replicas=2 --set leaderElection=true --set podDisruptionBudget.enabled=true --set podDisruptionBudget.minAvailable=2 >/dev/null 2>&1
           ! helm template voltrash charts/voltrash --set replicas=2 --set leaderElection=true --set podDisruptionBudget.enabled=true --set podDisruptionBudget.maxUnavailable=0 >/dev/null 2>&1

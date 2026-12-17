@@ -17,9 +17,10 @@ spec:
       # replace bearerTokenFile with authorization: {type: Bearer, credentials: {name: <secret>, key: token}}.
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       tlsConfig:
-        # Replace insecureSkipVerify with proper CA verification when serving
-        # metrics with a cluster-trusted TLS certificate.
-        insecureSkipVerify: true
+        # Verify the metrics server certificate by default. Set insecureSkipVerify
+        # to true only when the endpoint presents a certificate Prometheus cannot
+        # validate (for example a self-signed cert without a configured CA).
+        insecureSkipVerify: false
   selector:
     matchLabels:
       control-plane: controller-manager
