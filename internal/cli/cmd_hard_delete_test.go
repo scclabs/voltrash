@@ -301,4 +301,54 @@ func TestHardDelete(t *testing.T) {
 			t.Fatalf("expected ResourceVersion precondition '88', got %q", capturedRV)
 		}
 	})
+
+	t.Run("managed-pv-with-missing-annotation-fails-safe-to-retain-without-hanging", func(t *testing.T) {
+		pvc := makeBoundPVC("demo", "lost-ann", "pv-lost-ann-cli", "pvc-uid-lost")
+		pv := makeBoundPV(pvc, true, corev1.PersistentVolumeReclaimRetain)
+		// Wipe the recorded original policy; the CLI must not treat the managed
+		// PV as safe-to-destroy and must wait for Retain unprotection.
+		delete(pv.Annotations, trash.AnnotationOriginalReclaimPolicy)
+
+		var wg sync.WaitGroup
+		var h *testHarness
+		hooks := fakeHooks{
+			patchPVC: func(_, _ string, _ []byte) error {
+				wg.Go(func() {
+					time.Sleep(10 * time.Millisecond)
+					h.c.mutatePV("pv-lost-ann-cli", func(cur *corev1.PersistentVolume) {
+						delete(cur.Labels, trash.LabelManaged)
+					})
+				})
+				return nil
+			},
+		}
+		h = newTestHarness(t, "demo", hooks, pvc, pv)
+		err := h.app.Run(context.Background(), []string{"hard-delete", "lost-ann", "-y", "--timeout", "2s"})
+		wg.Wait()
+		if err != nil {
+			t.Fatalf("hard-delete with wiped annotation must not hang on Delete unprotection, got %v", err)
+		}
+		if !strings.Contains(h.err.String(), "missing or unrecognized") {
+			t.Fatalf("expected conservative Retain disclosure for wiped annotation, got:\n%s", h.err.String())
+		}
+		if _, err := h.c.GetPVC(context.Background(), "demo", "lost-ann"); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected PVC deleted, got err=%v", err)
+		}
+	})
+
+	t.Run("managed-pv-with-missing-annotation-prompt-discloses-retain-assumption", func(t *testing.T) {
+		pvc := makeBoundPVC("demo", "lost-ann-2", "pv-lost-ann-2", "pvc-uid-lost-2")
+		pv := makeBoundPV(pvc, true, corev1.PersistentVolumeReclaimRetain)
+		delete(pv.Annotations, trash.AnnotationOriginalReclaimPolicy)
+
+		h := newTestHarness(t, "demo", fakeHooks{}, pvc, pv)
+		h.in.WriteString("n\n")
+		err := h.app.Run(context.Background(), []string{"hard-delete", "lost-ann-2"})
+		if err == nil || !strings.Contains(err.Error(), "aborted") {
+			t.Fatalf("expected aborted on rejection, got %v", err)
+		}
+		if !strings.Contains(h.err.String(), "missing or unrecognized") {
+			t.Fatalf("expected prompt to disclose wiped-annotation Retain fallback, got:\n%s", h.err.String())
+		}
+	})
 }

@@ -356,7 +356,7 @@ func (r *ProtectReconciler) unmanagePV(ctx context.Context, pv *corev1.Persisten
 	if !trash.IsManaged(pv.Labels) || trash.IsTrashed(pv.Labels) {
 		return nil
 	}
-	restoredPolicy := trash.OriginalReclaimPolicy(pv.Annotations)
+	restoredPolicy := restoreReclaimPolicy(ctx, r.Recorder, eventActionUnprotect, pv)
 	patch := pvMergePatch{
 		labels: []kvPatch{kvDelete(trash.LabelManaged)},
 		annotations: []kvPatch{

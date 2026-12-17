@@ -54,25 +54,26 @@ import (
 )
 
 const (
-	eventReasonTrashed            = "Trashed"
-	eventReasonInvalidRetention   = "InvalidRetention"
-	eventReasonRetentionCapped    = "RetentionCapped"
-	eventReasonRetentionExtended  = "RetentionExtended"
-	eventReasonExtendRejected     = "ExtendRejected"
-	eventReasonRestoring          = "Restoring"
-	eventReasonRestored           = "Restored"
-	eventReasonRestoreConflict    = "RestoreConflict"
-	eventReasonRestoreInvalid     = "RestoreInvalid"
-	eventReasonPurgeInvalid       = "PurgeInvalid"
-	eventReasonPurgeDisabled      = "PurgeDisabled"
-	eventReasonInvalidAllowPurge  = "InvalidAllowPurge"
-	eventReasonPurged             = "Purged"
-	eventReasonExpired            = "Expired"
-	eventReasonExpiringSoon       = "ExpiringSoon"
-	eventReasonExpiryPaused       = "ExpiryPaused"
-	eventReasonInvalidQuota       = "InvalidQuota"
-	eventReasonTrashQuotaExceeded = "TrashQuotaExceeded"
-	eventReasonTrashQuotaEvicted  = "TrashQuotaEvicted"
+	eventReasonTrashed                      = "Trashed"
+	eventReasonInvalidRetention             = "InvalidRetention"
+	eventReasonRetentionCapped              = "RetentionCapped"
+	eventReasonRetentionExtended            = "RetentionExtended"
+	eventReasonExtendRejected               = "ExtendRejected"
+	eventReasonRestoring                    = "Restoring"
+	eventReasonRestored                     = "Restored"
+	eventReasonRestoreConflict              = "RestoreConflict"
+	eventReasonRestoreInvalid               = "RestoreInvalid"
+	eventReasonPurgeInvalid                 = "PurgeInvalid"
+	eventReasonPurgeDisabled                = "PurgeDisabled"
+	eventReasonInvalidAllowPurge            = "InvalidAllowPurge"
+	eventReasonPurged                       = "Purged"
+	eventReasonExpired                      = "Expired"
+	eventReasonExpiringSoon                 = "ExpiringSoon"
+	eventReasonExpiryPaused                 = "ExpiryPaused"
+	eventReasonInvalidQuota                 = "InvalidQuota"
+	eventReasonTrashQuotaExceeded           = "TrashQuotaExceeded"
+	eventReasonTrashQuotaEvicted            = "TrashQuotaEvicted"
+	eventReasonOriginalReclaimPolicyUnknown = "OriginalReclaimPolicyUnknown"
 
 	eventActionTrash      = "Trash"
 	eventActionExtend     = "Extend"
@@ -883,7 +884,7 @@ func (r *TrashReconciler) skipIntakeOnQuotaExceeded(
 	maxVolumes int,
 	maxBytes int64,
 ) error {
-	reclaimPolicy := trash.OriginalReclaimPolicy(pv.Annotations)
+	reclaimPolicy := restoreReclaimPolicy(ctx, r.Recorder, eventActionTrash, pv)
 	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, reclaimPVPatch(reclaimPolicy))
 	if err != nil {
 		return err
@@ -2173,6 +2174,25 @@ func (r *TrashReconciler) syncWaitingStatus(
 	return r.syncStatus(ctx, tv, want)
 }
 
+// restoreReclaimPolicy resolves the reclaim policy to restore on a managed PV
+// that is leaving voltrash protection (expiry, purge, quota eviction). It fails
+// safe: a missing, empty, or unrecognized original-reclaim-policy annotation
+// yields Retain, never Delete, because restoring Delete would let the CSI
+// destroy the backing storage while the recovery view is already gone. The
+// conservative fallback is observable via a Warning Event and a log line.
+func restoreReclaimPolicy(ctx context.Context, recorder events.EventRecorder, action string, pv *corev1.PersistentVolume) corev1.PersistentVolumeReclaimPolicy {
+	policy, ok := trash.KnownOriginalReclaimPolicy(pv.Annotations)
+	if ok {
+		return policy
+	}
+	recordEvent(recorder, pv, nil, corev1.EventTypeWarning, eventReasonOriginalReclaimPolicyUnknown, action,
+		"Original reclaim policy annotation %s on PersistentVolume %s is missing or unrecognized; failing safe to Retain",
+		trash.AnnotationOriginalReclaimPolicy, pv.Name)
+	logf.FromContext(ctx).Info("Original reclaim policy unknown, failing safe to Retain",
+		"pv", pv.Name, "action", action, "reclaimPolicy", policy)
+	return policy
+}
+
 func (r *TrashReconciler) reclaimPV(
 	ctx context.Context,
 	pv *corev1.PersistentVolume,
@@ -2196,7 +2216,7 @@ func (r *TrashReconciler) reclaimPVWithResult(
 		}
 	}
 
-	reclaimPolicy := trash.OriginalReclaimPolicy(pv.Annotations)
+	reclaimPolicy := restoreReclaimPolicy(ctx, r.Recorder, eventAction, pv)
 	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, reclaimPVPatch(reclaimPolicy))
 	if err != nil {
 		return err

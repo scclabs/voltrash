@@ -80,7 +80,7 @@ func (a *App) runHardDelete(ctx context.Context, opts GlobalOptions, args []stri
 	// Inspect the backing PV BEFORE prompting so permission errors fail early
 	// and Retain volumes are explicitly disclosed in the confirmation prompt.
 	pvName := pvc.Spec.VolumeName
-	pv, nativeUnmanagedRetain, expectedOrigPolicy, err := inspectBackingPVForHardDelete(ctx, c, ns, pvcName, pvName, pvc.UID)
+	pv, nativeUnmanagedRetain, expectedOrigPolicy, origPolicyKnown, err := inspectBackingPVForHardDelete(ctx, c, ns, pvcName, pvName, pvc.UID)
 	if err != nil {
 		return err
 	}
@@ -90,11 +90,17 @@ func (a *App) runHardDelete(ctx context.Context, opts GlobalOptions, args []stri
 	}
 
 	if !yes {
-		if err := a.confirmHardDelete(pvc, pv, boundPVName, nativeUnmanagedRetain, expectedOrigPolicy); err != nil {
+		if err := a.confirmHardDelete(pvc, pv, boundPVName, nativeUnmanagedRetain, expectedOrigPolicy, origPolicyKnown); err != nil {
 			return err
 		}
-	} else if nativeUnmanagedRetain || (pv != nil && expectedOrigPolicy == corev1.PersistentVolumeReclaimRetain) {
-		_, _ = fmt.Fprintf(a.Err, "NOTE: pv/%s has original reclaim policy Retain; underlying storage will be retained, not deleted.\n", boundPVName)
+	} else {
+		if nativeUnmanagedRetain || (pv != nil && origPolicyKnown && expectedOrigPolicy == corev1.PersistentVolumeReclaimRetain) {
+			_, _ = fmt.Fprintf(a.Err, "NOTE: pv/%s has original reclaim policy Retain; underlying storage will be retained, not deleted.\n", boundPVName)
+		}
+		if pv != nil && !nativeUnmanagedRetain && !origPolicyKnown {
+			_, _ = fmt.Fprintf(a.Err, "WARNING: pv/%s original reclaim policy annotation %s is missing or unrecognized; assuming Retain, so underlying storage will be retained, not deleted.\n",
+				boundPVName, trash.AnnotationOriginalReclaimPolicy)
+		}
 	}
 
 	// Label the PVC with trash=skip (guarded by RV+UID so a Pending->Bound or
@@ -123,22 +129,22 @@ func inspectBackingPVForHardDelete(
 	c Client,
 	ns, pvcName, pvName string,
 	pvcUID types.UID,
-) (*corev1.PersistentVolume, bool, corev1.PersistentVolumeReclaimPolicy, error) {
+) (*corev1.PersistentVolume, bool, corev1.PersistentVolumeReclaimPolicy, bool, error) {
 	if pvName == "" {
-		return nil, false, "", nil
+		return nil, false, "", true, nil
 	}
 	pvObj, pvErr := c.GetPV(ctx, pvName)
 	if pvErr != nil {
 		if apierrors.IsNotFound(pvErr) {
-			return nil, false, "", nil
+			return nil, false, "", true, nil
 		}
 		if apierrors.IsForbidden(pvErr) {
-			return nil, false, "", fmt.Errorf(
+			return nil, false, "", true, fmt.Errorf(
 				"get persistentvolume %s: %w (hard-delete requires get/watch permission on PersistentVolume to verify safe unprotection; "+
 					"namespace-only fallback: kubectl -n %s label pvc %s %s=%s, wait for unprotection, then delete the PVC)",
 				pvName, pvErr, ns, pvcName, trash.LabelTrash, trash.ValueSkip)
 		}
-		return nil, false, "", fmt.Errorf("get persistentvolume %s: %w", pvName, pvErr)
+		return nil, false, "", true, fmt.Errorf("get persistentvolume %s: %w", pvName, pvErr)
 	}
 	// Verify ClaimRef identity so an unbound/Pending PVC referencing another
 	// PVC's volumeName never waits on an unrelated PV and keeps RV preconditions.
@@ -146,16 +152,22 @@ func inspectBackingPVForHardDelete(
 		pvObj.Spec.ClaimRef.Namespace != ns ||
 		pvObj.Spec.ClaimRef.Name != pvcName ||
 		(pvcUID != "" && pvObj.Spec.ClaimRef.UID != pvcUID) {
-		return nil, false, "", nil
+		return nil, false, "", true, nil
 	}
 	managed := trash.IsManaged(pvObj.Labels)
 	nativeUnmanagedRetain := !managed &&
 		pvObj.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimRetain
 	expectedPolicy := pvObj.Spec.PersistentVolumeReclaimPolicy
+	// A managed PV's recorded original policy drives both the confirmation
+	// disclosure and the unprotection wait. Fail safe: if the annotation is
+	// missing or unrecognized we assume Retain (never Delete), so hard-delete is
+	// never presented as destroying storage when that cannot be proven, and the
+	// wait matches the controller's conservative Retain restore.
+	origPolicyKnown := true
 	if managed {
-		expectedPolicy = trash.OriginalReclaimPolicy(pvObj.Annotations)
+		expectedPolicy, origPolicyKnown = trash.KnownOriginalReclaimPolicy(pvObj.Annotations)
 	}
-	return pvObj, nativeUnmanagedRetain, expectedPolicy, nil
+	return pvObj, nativeUnmanagedRetain, expectedPolicy, origPolicyKnown, nil
 }
 
 func (a *App) confirmHardDelete(
@@ -164,6 +176,7 @@ func (a *App) confirmHardDelete(
 	pvName string,
 	nativeUnmanagedRetain bool,
 	expectedOrigPolicy corev1.PersistentVolumeReclaimPolicy,
+	origPolicyKnown bool,
 ) error {
 	capStr := dashPlaceholder
 	if q, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
@@ -174,8 +187,12 @@ func (a *App) confirmHardDelete(
 		fmt.Sprintf("  %s/%s  phase=%s  volume=%s  capacity=%s",
 			pvc.Namespace, pvc.Name, valueOrDash(string(pvc.Status.Phase)), valueOrDash(pvName), capStr),
 	}
-	if nativeUnmanagedRetain || (pv != nil && expectedOrigPolicy == corev1.PersistentVolumeReclaimRetain) {
+	if nativeUnmanagedRetain || (pv != nil && origPolicyKnown && expectedOrigPolicy == corev1.PersistentVolumeReclaimRetain) {
 		lines = append(lines, fmt.Sprintf("  NOTE: pv/%s has original reclaim policy Retain; underlying storage will be retained, not deleted.", pvName))
+	}
+	if pv != nil && !nativeUnmanagedRetain && !origPolicyKnown {
+		lines = append(lines, fmt.Sprintf("  WARNING: pv/%s original reclaim policy annotation %s is missing or unrecognized; assuming Retain, so underlying storage will be retained, not deleted.",
+			pvName, trash.AnnotationOriginalReclaimPolicy))
 	}
 	return confirmPrompt(a.In, a.Err, lines, "Proceed with permanent hard-delete?")
 }

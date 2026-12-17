@@ -1314,3 +1314,82 @@ func TestPurgeRecoveryUnderPauseExpiryAndFinishRestoreCacheLag(t *testing.T) {
 		}
 	})
 }
+
+func TestExpireFailsSafeToRetainWhenOriginalPolicyAnnotationMissing(t *testing.T) {
+	ctx := context.Background()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-demo", UID: "uid-demo"}}
+	// A managed, trashed, Released PV whose original-reclaim-policy annotation was
+	// wiped; expire-at is already in the past so Reconcile reaches the expiry
+	// reclaim path that restores the recorded policy.
+	pv := newTrashedPV("pv-lost-ann", "ns-demo", "uid-demo", "data", "claim-1", "tv-lost-ann", "tv-uid-lost-ann")
+	expired := time.Unix(1700000000, 0).UTC()
+	pv.Annotations[trash.AnnotationExpireAt] = expired.Add(-time.Hour).Format(time.RFC3339)
+	delete(pv.Annotations, trash.AnnotationOriginalReclaimPolicy)
+	tv := &voltrashv1alpha1.TrashedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "tv-lost-ann", Namespace: "ns-demo", UID: "tv-uid-lost-ann"},
+		Spec: voltrashv1alpha1.TrashedVolumeSpec{
+			ClaimName:        "data",
+			VolumeName:       "pv-lost-ann",
+			Capacity:         resource.MustParse("10Gi"),
+			StorageClassName: "standard",
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			TrashedAt:        metav1.NewTime(expired.Add(-24 * time.Hour)),
+			ExpireAt:         metav1.NewTime(expired),
+		},
+	}
+
+	c := newSecurityClient(t, ns, pv, tv)
+	rec := events.NewFakeRecorder(30)
+	r := &TrashReconciler{
+		Client:           c,
+		DefaultRetention: 24 * time.Hour,
+		Recorder:         rec,
+		Now:              func() time.Time { return expired.Add(time.Hour) },
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-lost-ann"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotPV := &corev1.PersistentVolume{}
+	if err := c.Get(ctx, types.NamespacedName{Name: "pv-lost-ann"}, gotPV); err != nil {
+		t.Fatal(err)
+	}
+	// Fail-safe: restoring Delete here would hand the PV to the CSI for storage
+	// destruction after the TrashedVolume (recovery view) is already deleted.
+	if gotPV.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+		t.Fatalf("expired PV with wiped annotation reclaim policy = %q, want Retain (fail-safe)", gotPV.Spec.PersistentVolumeReclaimPolicy)
+	}
+	if trash.IsManaged(gotPV.Labels) || trash.IsTrashed(gotPV.Labels) {
+		t.Fatalf("expected PV unmanaged after reclaim, got labels=%v", gotPV.Labels)
+	}
+	if evs := drainEvents(rec); !hasEvent(evs, eventReasonOriginalReclaimPolicyUnknown) {
+		t.Fatalf("expected %s Warning Event, got %v", eventReasonOriginalReclaimPolicyUnknown, evs)
+	}
+}
+
+func TestUnmanageFailsSafeToRetainWhenOriginalPolicyAnnotationMissing(t *testing.T) {
+	ctx := context.Background()
+	pv := newBoundPV("pv-unmanage-lost", "ns-enabled", "c-um", "fast", true)
+	delete(pv.Annotations, trash.AnnotationOriginalReclaimPolicy)
+
+	c := newSecurityClient(t, pv)
+	rec := events.NewFakeRecorder(10)
+	r := &ProtectReconciler{Client: c, Recorder: rec}
+	if err := r.unmanagePV(ctx, pv); err != nil {
+		t.Fatal(err)
+	}
+
+	got := &corev1.PersistentVolume{}
+	if err := c.Get(ctx, types.NamespacedName{Name: "pv-unmanage-lost"}, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+		t.Fatalf("unmanaged PV with wiped annotation reclaim policy = %q, want Retain (fail-safe)", got.Spec.PersistentVolumeReclaimPolicy)
+	}
+	if trash.IsManaged(got.Labels) {
+		t.Fatalf("expected managed label removed, got %v", got.Labels)
+	}
+	if evs := drainEvents(rec); !hasEvent(evs, eventReasonOriginalReclaimPolicyUnknown) {
+		t.Fatalf("expected %s Warning Event, got %v", eventReasonOriginalReclaimPolicyUnknown, evs)
+	}
+}
