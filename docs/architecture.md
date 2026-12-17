@@ -53,7 +53,7 @@ PV 进入 Released
    - 创建成功后再将 PV 的 `spec.claimRef` 直接对齐至新 PVC 的名称与 **`UID`**（避免出现 `claimRef.UID` 为空的跨命名空间或并发 PVC 劫持窗口）；
    - 若目标 PVC 名称已被占用、处于 `Lost` 或正在终止，先清理改名恢复残留的旧未绑定 PVC，发出 `RestoreConflict` Warning Event 并以有上限的指数退避重试，直至冲突解除或租户修改 `spec.restoreClaimName`（立即唤醒）；若创建因配额/RBAC 遭遇 `403 Forbidden` 则归类为可重试的 `RestoreConflict`，遭遇 `422 Invalid` 则归类为 `RestoreInvalid`；
    - PVC 进入 `Bound` 后先以前置条件删除 `TrashedVolume` 再清理回收站标记（发送 `Restored` Event），PV 继续保持 `Retain` 托管以便后续再次受到保护（若恢复完成时所属范围已排除或标记 `trash=skip`，`ProtectReconciler` 随即取消托管）。若恢复途中 `TrashedVolume` 消失，只要 PV 的 `claimRef` 曾指向新恢复 PVC 或 `UID` 被清空，控制器会立即将其锁回原 `claim-uid`（或哨兵 UID），防止被其他 PVC 误绑定。
-4. **延长保留期（Extend）**：租户可通过 `spec.extendUntil` 将过期时间向后延长（仅允许单调延后，绝不缩短 PV 上已有的 `expire-at`；即使此前因策略禁用清空进入 `PurgeDisabled` 阶段仍允许延期），总保留时长受 `effectiveMax = max(--max-retention, --default-retention)`（`--max-retention` 默认 `720h`，`0` 表示不限制）严格约束；超出上限时拒绝修改 PV 并记录 `ExtendRejected` Condition 与 Warning Event。集群管理员直接调整 PV 的 `voltrash.scclabs.dev/expire-at` 注解也会自动同步至 `TrashedVolume.status.expireAt`。
+4. **延长保留期（Extend）**：租户可通过 `spec.extendUntil` 将过期时间向后延长（仅允许单调延后，绝不缩短 PV 上已有的 `expire-at`；即使此前因策略禁用清空进入 `PurgeDisabled` 阶段仍允许延期），总保留时长受 `effectiveMax = max(--max-retention, --default-retention)`（`--max-retention` 默认 `720h`、须为正值，`0` 会被拒绝；未设置时回退 `trash.DefaultMaxRetention` 30 天）严格约束；超出上限时拒绝修改 PV 并记录 `ExtendRejected` Condition 与 Warning Event。集群管理员直接调整 PV 的 `voltrash.scclabs.dev/expire-at` 注解也会自动同步至 `TrashedVolume.status.expireAt`。
 5. **临期预警、立即清空、暂停到期与到期回收（ExpiringSoon / Purge / Pause Expiry / Expire）**：
    - **临期预警**：当 `--expiring-soon-threshold > 0`（默认 `24h`）且未暂停到期时，剩余时间落入 `(0, threshold]` 区间会设置 `ExpiringSoon=True` Condition 并针对每个 `expireAt` 时间戳发送一次 `ExpiringSoon` Warning Event；尚未进入窗口时控制器将 `RequeueAfter` 对齐至 `expireAt - threshold - now`。
    - **立即清空（Purge）**：需同时满足全局 `--allow-purge=true` 且所属 Namespace 未通过 `voltrash.scclabs.dev/allow-purge="false"` 禁用（非法值遵循 fail-closed 禁用并发出 `InvalidAllowPurge` Warning Event）。`TrashReconciler` 监听 `Namespace` 元数据变更，在 `allow-purge` 注解放开后即时唤醒该命名空间内处于 `PurgeDisabled` 的卷完成清空。允许时先将 PV `expire-at` 落盘为当前时间（确保崩溃安全），再以前置条件删除 `TrashedVolume` 并将 `Released` PV 还原为原回收策略（仅精确 `Delete` 才还原为 `Delete`；注解缺失、为空或非法时 fail-safe 保持 `Retain`）交由 CSI 销毁。
@@ -76,6 +76,6 @@ PV 进入 Released
 2. **StorageClass 级**：若 Namespace 未配置、值非法或命名空间已不存在，读取 PV 所属 `StorageClass` 的 `voltrash.scclabs.dev/retention` 注解。若注解值非法，记录日志并向该 StorageClass 发送 `InvalidRetention` Warning Event（关联 PV），然后回退全局默认值。
 3. **全局默认**：回退 Manager 的 `--default-retention` 参数（默认 `168h`，即 7 天）。
 
-**上限截断（`--max-retention`）**：当 `--max-retention > 0` 时，控制器计算有效上限 `effectiveMax = max(--max-retention, --default-retention)`。若解析出的保留期超过 `effectiveMax`，自动截断为 `effectiveMax`，记录 `voltrash_operations_total{operation="retention",result="capped"}` 指标与 Info 日志，并向对应 Namespace 或 StorageClass 发送 `RetentionCapped` Warning Event（关联 PV）。
+**上限截断（`--max-retention`）**：控制器始终计算有效上限 `effectiveMax = max(--max-retention, --default-retention)`（`--max-retention` 须为正值、不可为 `0`；未设置时回退 `trash.DefaultMaxRetention`，即 30 天），因此上限恒定生效、不存在“无上限”模式。若解析出的保留期超过 `effectiveMax`，自动截断为 `effectiveMax`，记录 `voltrash_operations_total{operation="retention",result="capped"}` 指标与 Info 日志，并向对应 Namespace 或 StorageClass 发送 `RetentionCapped` Warning Event（关联 PV）。
 
 上层多租户平台只需将租户或存储等级保留期同步渲染到 Namespace 或 StorageClass 的 `voltrash.scclabs.dev/retention` 注解，即可实现差异化保留期，无需 `voltrash` 感知外部平台 CRD 或 ConfigMap。

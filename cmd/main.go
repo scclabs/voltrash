@@ -127,7 +127,8 @@ func bindFlags(f *managerFlags) {
 			"annotation "+trash.AnnotationRetention+" (e.g. 168h, 7d).")
 	flag.StringVar(&f.maxRetentionRaw, "max-retention", "720h",
 		"Maximum total retention duration from trashedAt allowed via annotations or "+
-			"TrashedVolume.spec.extendUntil (e.g. 720h, 30d; set to 0 to disable the limit).")
+			"TrashedVolume.spec.extendUntil (e.g. 720h, 30d; must be positive; 0 does not disable "+
+			"the limit, set an explicit large value such as 87600h for effectively unbounded retention).")
 	flag.BoolVar(&f.allowPurge, "allow-purge", true,
 		"Allow immediate reclamation of trashed volumes when TrashedVolume.spec.purge is set to true.")
 	flag.BoolVar(&f.pauseExpiry, "pause-expiry", false,
@@ -176,9 +177,18 @@ func validateFlags(f *managerFlags) (parsedConfig, error) {
 	if err != nil {
 		return cfg, fmt.Errorf("invalid --default-retention %q: %w", f.defaultRetentionRaw, err)
 	}
-	cfg.maxRetention, err = trash.ParseNonNegativeDuration(f.maxRetentionRaw)
+	// --max-retention must be strictly positive. The former "0 disables the
+	// limit" sentinel silently turned the retention cap into a fail-open policy
+	// (tenants could extend spec.extendUntil without bound), so it is rejected
+	// with guidance instead of being accepted.
+	cfg.maxRetention, err = trash.ParseDuration(f.maxRetentionRaw)
 	if err != nil {
-		return cfg, fmt.Errorf("invalid --max-retention %q: %w", f.maxRetentionRaw, err)
+		return cfg, fmt.Errorf(
+			"invalid --max-retention %q: %w; --max-retention must be a positive duration and 0 no "+
+				"longer disables the limit (for effectively unbounded retention set an explicit "+
+				"large value such as 87600h for 10 years)",
+			f.maxRetentionRaw, err,
+		)
 	}
 	cfg.expiringSoonThreshold, err = trash.ParseNonNegativeDuration(f.expiringSoonThresholdRaw)
 	if err != nil {
@@ -279,7 +289,7 @@ func main() {
 		setupLog.Error(err, "Invalid manager flag configuration")
 		os.Exit(1)
 	}
-	if cfg.maxRetention > 0 && cfg.defaultRetention > cfg.maxRetention {
+	if cfg.defaultRetention > cfg.maxRetention {
 		setupLog.Info("Raised effective max retention to match default retention",
 			"maxRetention", cfg.maxRetention.String(),
 			"defaultRetention", cfg.defaultRetention.String())
