@@ -137,14 +137,44 @@ func TestTrashedVolumeName(t *testing.T) {
 }
 
 func TestOriginalReclaimPolicy(t *testing.T) {
-	if got := OriginalReclaimPolicy(nil); got != corev1.PersistentVolumeReclaimDelete {
-		t.Errorf("OriginalReclaimPolicy(nil) = %q, want Delete", got)
+	// Fail-safe: a lost or corrupted annotation is NOT proof the original policy
+	// was Delete. Falling back to Delete would let the CSI destroy the backing
+	// storage on expiry, so any unrecognized value must fall back to Retain.
+	if got := OriginalReclaimPolicy(nil); got != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("OriginalReclaimPolicy(nil) = %q, want Retain (fail-safe)", got)
+	}
+	if got := OriginalReclaimPolicy(map[string]string{AnnotationOriginalReclaimPolicy: ""}); got != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("OriginalReclaimPolicy(empty) = %q, want Retain (fail-safe)", got)
 	}
 	if got := OriginalReclaimPolicy(map[string]string{AnnotationOriginalReclaimPolicy: "Retain"}); got != corev1.PersistentVolumeReclaimRetain {
 		t.Errorf("OriginalReclaimPolicy(Retain) = %q, want Retain", got)
 	}
-	if got := OriginalReclaimPolicy(map[string]string{AnnotationOriginalReclaimPolicy: "InvalidPolicy"}); got != corev1.PersistentVolumeReclaimDelete {
-		t.Errorf("OriginalReclaimPolicy(InvalidPolicy) = %q, want Delete", got)
+	if got := OriginalReclaimPolicy(map[string]string{AnnotationOriginalReclaimPolicy: "Delete"}); got != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("OriginalReclaimPolicy(Delete) = %q, want Delete", got)
+	}
+	if got := OriginalReclaimPolicy(map[string]string{AnnotationOriginalReclaimPolicy: "InvalidPolicy"}); got != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("OriginalReclaimPolicy(InvalidPolicy) = %q, want Retain (fail-safe)", got)
+	}
+}
+
+func TestKnownOriginalReclaimPolicy(t *testing.T) {
+	cases := []struct {
+		name   string
+		ann    map[string]string
+		want   corev1.PersistentVolumeReclaimPolicy
+		wantOK bool
+	}{
+		{name: "retain", ann: map[string]string{AnnotationOriginalReclaimPolicy: "Retain"}, want: corev1.PersistentVolumeReclaimRetain, wantOK: true},
+		{name: "delete", ann: map[string]string{AnnotationOriginalReclaimPolicy: "Delete"}, want: corev1.PersistentVolumeReclaimDelete, wantOK: true},
+		{name: "nil", ann: nil, want: corev1.PersistentVolumeReclaimRetain, wantOK: false},
+		{name: "empty", ann: map[string]string{AnnotationOriginalReclaimPolicy: ""}, want: corev1.PersistentVolumeReclaimRetain, wantOK: false},
+		{name: "invalid", ann: map[string]string{AnnotationOriginalReclaimPolicy: "Recycle"}, want: corev1.PersistentVolumeReclaimRetain, wantOK: false},
+	}
+	for _, tc := range cases {
+		got, ok := KnownOriginalReclaimPolicy(tc.ann)
+		if got != tc.want || ok != tc.wantOK {
+			t.Errorf("%s: KnownOriginalReclaimPolicy() = (%q, %v), want (%q, %v)", tc.name, got, ok, tc.want, tc.wantOK)
+		}
 	}
 }
 
