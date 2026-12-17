@@ -1,6 +1,6 @@
 # Build the manager binary natively on $BUILDPLATFORM and cross-compile for $TARGETOS/$TARGETARCH.
 # Override BASE_IMAGE to build from another registry, e.g. docker.io/library/golang:1.26
-ARG BASE_IMAGE=golang:1.26
+ARG BASE_IMAGE=golang:1.26.12@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f
 FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH
@@ -25,7 +25,7 @@ RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
 
 # Use distroless as minimal base image to package the manager binary
 # Refer to https://github.com/GoogleContainerTools/distroless for more details
-FROM gcr.io/distroless/static:nonroot
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 LABEL org.opencontainers.image.title="voltrash" \
       org.opencontainers.image.description="Kubernetes persistent volume recycle bin operator" \
       org.opencontainers.image.source="https://github.com/scclabs/voltrash" \
