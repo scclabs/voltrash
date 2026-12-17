@@ -110,62 +110,66 @@ type parsedConfig struct {
 	leaderElectionNamespace string
 }
 
-func bindFlags(f *managerFlags) {
-	flag.StringVar(&f.metricsAddr, "metrics-bind-address", "0",
+// bindFlags registers the manager flags on fs. It takes an explicit FlagSet so
+// the registered defaults (notably the deny-by-default --allow-purge) can be
+// asserted in tests without mutating the global flag.CommandLine.
+func bindFlags(fs *flag.FlagSet, f *managerFlags) {
+	fs.StringVar(&f.metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to. "+
 			"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
-	flag.StringVar(&f.metricsCertPath, "metrics-cert-path", "",
+	fs.StringVar(&f.metricsCertPath, "metrics-cert-path", "",
 		"The directory containing the metrics server TLS certificate and key (optional; uses self-signed cert when empty).")
-	flag.StringVar(&f.metricsCertName, "metrics-cert-name", "tls.crt",
+	fs.StringVar(&f.metricsCertName, "metrics-cert-name", "tls.crt",
 		"The name of the metrics server TLS certificate file inside --metrics-cert-path.")
-	flag.StringVar(&f.metricsCertKey, "metrics-cert-key", "tls.key",
+	fs.StringVar(&f.metricsCertKey, "metrics-cert-key", "tls.key",
 		"The name of the metrics server TLS key file inside --metrics-cert-path.")
-	flag.StringVar(&f.probeAddr, "health-probe-bind-address", ":8081",
+	fs.StringVar(&f.probeAddr, "health-probe-bind-address", ":8081",
 		"The address the probe endpoint binds to.")
-	flag.StringVar(&f.defaultRetentionRaw, "default-retention", "168h",
+	fs.StringVar(&f.defaultRetentionRaw, "default-retention", "168h",
 		"Default retention duration for trashed volumes when not overridden by Namespace or StorageClass "+
 			"annotation "+trash.AnnotationRetention+" (e.g. 168h, 7d).")
-	flag.StringVar(&f.maxRetentionRaw, "max-retention", "720h",
+	fs.StringVar(&f.maxRetentionRaw, "max-retention", "720h",
 		"Maximum total retention duration from trashedAt allowed via annotations or "+
 			"TrashedVolume.spec.extendUntil (e.g. 720h, 30d; must be positive; 0 does not disable "+
 			"the limit, set an explicit large value such as 87600h for effectively unbounded retention).")
-	flag.BoolVar(&f.allowPurge, "allow-purge", true,
-		"Allow immediate reclamation of trashed volumes when TrashedVolume.spec.purge is set to true.")
-	flag.BoolVar(&f.pauseExpiry, "pause-expiry", false,
+	fs.BoolVar(&f.allowPurge, "allow-purge", false,
+		"Deny immediate reclamation of trashed volumes by default. Set to true to allow immediate "+
+			"reclamation when TrashedVolume.spec.purge is set to true.")
+	fs.BoolVar(&f.pauseExpiry, "pause-expiry", false,
 		"Pause automatic expiration reclamation while keeping protection, intake, restore, extend, and purge active.")
-	flag.StringVar(&f.expiringSoonThresholdRaw, "expiring-soon-threshold", "24h",
+	fs.StringVar(&f.expiringSoonThresholdRaw, "expiring-soon-threshold", "24h",
 		"Lead time before expiration to emit ExpiringSoon warnings and metrics (e.g. 24h, 2d; 0 disables).")
-	flag.StringVar(&f.includeStorageClassesRaw, "include-storage-classes", "",
+	fs.StringVar(&f.includeStorageClassesRaw, "include-storage-classes", "",
 		"Comma-separated list of StorageClass names to protect (empty protects all unless excluded).")
-	flag.StringVar(&f.excludeStorageClassesRaw, "exclude-storage-classes", "",
+	fs.StringVar(&f.excludeStorageClassesRaw, "exclude-storage-classes", "",
 		"Comma-separated list of StorageClass names excluded from protection (takes precedence over include).")
-	flag.StringVar(&f.excludeNamespacesRaw, "exclude-namespaces", "",
+	fs.StringVar(&f.excludeNamespacesRaw, "exclude-namespaces", "",
 		"Comma-separated list of Namespace names excluded from protection.")
-	flag.StringVar(&f.namespaceSelectorRaw, "namespace-selector", "",
+	fs.StringVar(&f.namespaceSelectorRaw, "namespace-selector", "",
 		"Kubernetes label selector matching Namespaces eligible for protection "+
 			"(e.g. voltrash.scclabs.dev/enabled=true).")
-	flag.IntVar(&f.maxTrashedVolumesPerNS, "max-trashed-volumes-per-namespace", 0,
+	fs.IntVar(&f.maxTrashedVolumesPerNS, "max-trashed-volumes-per-namespace", 0,
 		"Maximum number of trashed volumes allowed per Namespace (0 disables the limit).")
-	flag.StringVar(&f.maxTrashedBytesPerNSRaw, "max-trashed-bytes-per-namespace", "0",
+	fs.StringVar(&f.maxTrashedBytesPerNSRaw, "max-trashed-bytes-per-namespace", "0",
 		"Maximum total storage capacity of trashed volumes per Namespace as a Kubernetes Quantity "+
 			"(e.g. 500Gi; 0 disables).")
-	flag.StringVar(&f.quotaExceededPolicyRaw, "quota-exceeded-policy", trash.QuotaPolicySkip,
+	fs.StringVar(&f.quotaExceededPolicyRaw, "quota-exceeded-policy", trash.QuotaPolicySkip,
 		"Action when a Namespace trash quota would be exceeded on intake: skip or evict-oldest.")
-	flag.BoolVar(&f.enableLeaderElection, "leader-elect", false,
+	fs.BoolVar(&f.enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
-	flag.StringVar(&f.leaderElectionNamespace, "leader-election-namespace", "",
+	fs.StringVar(&f.leaderElectionNamespace, "leader-election-namespace", "",
 		"Namespace used for the leader election Lease (defaults to the in-cluster Pod namespace when empty).")
-	flag.BoolVar(&f.secureMetrics, "metrics-secure", true,
+	fs.BoolVar(&f.secureMetrics, "metrics-secure", true,
 		"If set, the metrics endpoint is served securely via HTTPS. "+
 			"Use --metrics-secure=false to use HTTP instead.")
-	flag.BoolVar(&f.enableHTTP2, "enable-http2", false,
+	fs.BoolVar(&f.enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics server.")
-	flag.Float64Var(&f.kubeAPIQPS, "kube-api-qps", 50,
+	fs.Float64Var(&f.kubeAPIQPS, "kube-api-qps", 50,
 		"Maximum sustained QPS to the Kubernetes API server from the controller client.")
-	flag.IntVar(&f.kubeAPIBurst, "kube-api-burst", 100,
+	fs.IntVar(&f.kubeAPIBurst, "kube-api-burst", 100,
 		"Maximum burst for throttle to the Kubernetes API server from the controller client.")
-	flag.IntVar(&f.maxConcurrentReconciles, "max-concurrent-reconciles", 8,
+	fs.IntVar(&f.maxConcurrentReconciles, "max-concurrent-reconciles", 8,
 		"Maximum number of concurrent reconciles per controller.")
 }
 
@@ -275,7 +279,7 @@ var _ manager.LeaderElectionRunnable = (*cacheSyncReadiness)(nil)
 
 func main() {
 	var f managerFlags
-	bindFlags(&f)
+	bindFlags(flag.CommandLine, &f)
 	opts := zap.Options{
 		Development: false,
 	}

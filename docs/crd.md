@@ -64,7 +64,7 @@ status:
 | `restoreClaimName` | string | 可变（≤253） | 改名恢复时的目标 PVC 名称；省略时沿用 `claimName` |
 | `restoreLabels` | map[string]string | 可变（≤32 项） | 恢复 PVC 时写入的自定义 labels；key 1..317 字符、value ≤ 63 字符；CRD CEL 拒绝 15 个系统保留前缀（`voltrash.scclabs.dev/`、`kubernetes.io/`、`k8s.io/`、`pv.kubernetes.io/`、`volume.kubernetes.io/`、`volume.beta.kubernetes.io/`、`beta.kubernetes.io/`、`alpha.kubernetes.io/`、`storage.k8s.io/`、`csi.storage.k8s.io/`、`snapshot.storage.kubernetes.io/`、`node.kubernetes.io/`、`topology.kubernetes.io/`、`security.kubernetes.io/`、`serviceaccount.kubernetes.io/`），控制器与 CLI 侧进一步通配拒绝全部 `*.voltrash.scclabs.dev/`、`*.k8s.io/`、`*.kubernetes.io/`（显式放行 `app.kubernetes.io/`）并执行标准 K8s 标签语法校验 |
 | `restoreAnnotations` | map[string]string | 可变（≤32 项） | 恢复 PVC 时写入的自定义 annotations；key 1..317 字符、value 为合法 UTF-8 且 ≤ 1024 字符（CRD CEL 与控制器/CLI 按 Unicode 码点数一致校验）；采用与 `restoreLabels` 相同的保留前缀及注解键校验规则；控制器随后仍会无条件覆写 `voltrash.scclabs.dev/restored-from` |
-| `purge` | bool | 单向（`false → true`） | 设为 `true` 触发立即清空回收（需全局 `--allow-purge=true` 且命名空间未通过 `allow-purge="false"` 禁用）；不可回退，与 `restore` 互斥 |
+| `purge` | bool | 单向（`false → true`） | 设为 `true` 触发立即清空回收（默认拒绝，需运维显式全局 `--allow-purge=true`，且命名空间未通过 `allow-purge="false"` 禁用；否则卷进入 `PurgeDisabled`）；不可回退，与 `restore` 互斥 |
 | `extendUntil` | Time | 可变（须 `timestamp(extendUntil) > timestamp(spec.expireAt)`） | 请求将过期时间延后至指定 RFC3339 时间；受 `max(--max-retention, --default-retention)` 上限约束，绝不缩短 PV 现有 `expire-at`（在 `PurgeDisabled` 阶段同样可延期） |
 
 ### Status 字段与阶段说明
@@ -96,7 +96,7 @@ kubectl patch vt <name> --type=merge -p '{"spec":{"restore":true,"restoreClaimNa
 # 延长保留期（不超过 trashedAt + max(--max-retention, --default-retention)）
 kubectl patch vt <name> --type=merge -p '{"spec":{"extendUntil":"2026-12-20T00:00:00Z"}}'
 
-# 立即清空 / 提前销毁回收站卷（需全局与命名空间均允许 purge）
+# 立即清空 / 提前销毁回收站卷（默认拒绝，需运维显式开启全局 --allow-purge=true 且命名空间均允许 purge）
 kubectl patch vt <name> --type=merge -p '{"spec":{"purge":true}}'
 
 # 跳过回收站直接硬删某个 PVC（给 PVC、Namespace 或 StorageClass 打标；PVC 场景推荐使用 kubectl voltrash hard-delete）
@@ -149,7 +149,7 @@ kubectl voltrash recover-orphan pvc-8f9e1a2b-... --to-namespace demo-recovery --
 | --- | --- | --- |
 | Namespace Annotation | `voltrash.scclabs.dev/retention` | 覆盖该命名空间的回收站保留时长（优先级最高；支持 `72h`、`7d`、`1d12h`；非法值触发 `InvalidRetention` 并回退下一级；超限时受 `--max-retention` 截断） |
 | StorageClass Annotation | `voltrash.scclabs.dev/retention` | 覆盖该 StorageClass 的回收站保留时长（次于 Namespace、高于 `--default-retention`；非法值触发 `InvalidRetention` 并回退默认；超限时受 `--max-retention` 截断） |
-| Namespace Annotation | `voltrash.scclabs.dev/allow-purge` | 命名空间级立即清空开关（`"true"` / `"false"`）；实时监听生效、只能收紧全局 `--allow-purge=true`，设为 `"false"` 或非法值均禁用清空（非法值触发 `InvalidAllowPurge` Warning Event） |
+| Namespace Annotation | `voltrash.scclabs.dev/allow-purge` | 命名空间级立即清空开关（`"true"` / `"false"`）；实时监听生效、只能收紧全局 `--allow-purge`（全局默认拒绝，注解无法放宽），设为 `"false"` 或非法值均禁用清空（非法值触发 `InvalidAllowPurge` Warning Event） |
 | Namespace Annotation | `voltrash.scclabs.dev/max-trashed-volumes` | 覆盖该命名空间的最大回收站卷数（若全局 `--max-trashed-volumes-per-namespace > 0` 则受全局上限约束；非法值触发 `InvalidQuota` 并回退全局值） |
 | Namespace Annotation | `voltrash.scclabs.dev/max-trashed-bytes` | 覆盖该命名空间的最大回收站总容量（Kubernetes Quantity，如 `200Gi`；若全局 `--max-trashed-bytes-per-namespace > 0` 则受全局上限约束；非法值触发 `InvalidQuota` 并回退全局值） |
 | PVC / Namespace / StorageClass Label | `voltrash.scclabs.dev/trash=skip` | 跳过回收站：将关联托管 PV 恢复为原回收策略并取消托管 |

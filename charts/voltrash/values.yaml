@@ -38,9 +38,12 @@ defaultRetention: 168h
 # explicit large value such as 87600h (10 years).
 maxRetention: 720h
 
-# Allow immediate reclamation when TrashedVolume.spec.purge is set to true.
-# Can be tightened per Namespace via annotation voltrash.scclabs.dev/allow-purge="false".
-allowPurge: true
+# Immediate reclamation when TrashedVolume.spec.purge is set to true is denied
+# by default. Set allowPurge=true to opt in: it is irreversible and destructive
+# (the underlying volume is handed back to CSI for deletion), so enable it only
+# deliberately. A Namespace can further tighten the global setting via annotation
+# voltrash.scclabs.dev/allow-purge="false" (annotations can only tighten, never relax).
+allowPurge: false
 
 # Pause automatic expiration reclamation (protection, intake, restore, extend, and
 # explicit purge continue operating).

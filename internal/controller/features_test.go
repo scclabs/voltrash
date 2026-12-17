@@ -493,6 +493,89 @@ func TestNamespaceAllowPurgeOverride(t *testing.T) {
 	}
 }
 
+// TestPurgeDenyByDefaultConfiguration proves the runtime contract behind the
+// deny-by-default --allow-purge flag: with the operator configured with the
+// default (AllowPurge left at its zero value, i.e. false), a TrashedVolume with
+// spec.purge=true must NOT be reclaimed (it enters PurgeDisabled); only an
+// explicit AllowPurge: true honors the request.
+func TestPurgeDenyByDefaultConfiguration(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name        string
+		allowPurge  bool
+		wantPurged  bool
+		wantDisable bool
+	}{
+		{name: "default configuration denies purge", allowPurge: false, wantPurged: false, wantDisable: true},
+		{name: "explicit enable honors purge", allowPurge: true, wantPurged: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: "ns-default",
+				UID:  "uid-ns-default",
+			}}
+			tvName := trash.TrashedVolumeName("data", "claim-d")
+			pv := newTrashedPV("pv-d", "ns-default", "uid-ns-default", "data", "claim-d", tvName, "tv-uid-d")
+			pv.Annotations[trash.AnnotationTrashedAt] = now.Add(-time.Hour).Format(time.RFC3339)
+			pv.Annotations[trash.AnnotationExpireAt] = now.Add(24 * time.Hour).Format(time.RFC3339)
+			tv := &voltrashv1alpha1.TrashedVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: tvName, Namespace: "ns-default", UID: "tv-uid-d", Generation: 2},
+				Spec: voltrashv1alpha1.TrashedVolumeSpec{
+					ClaimName:        "data",
+					VolumeName:       "pv-d",
+					Capacity:         resource.MustParse("10Gi"),
+					StorageClassName: "standard",
+					AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					TrashedAt:        metav1.NewTime(now.Add(-time.Hour)),
+					ExpireAt:         metav1.NewTime(now.Add(24 * time.Hour)),
+					Purge:            true,
+				},
+			}
+
+			c := newSecurityClient(t, ns, pv, tv)
+			rec := events.NewFakeRecorder(10)
+			r := &TrashReconciler{
+				Client:     c,
+				AllowPurge: tc.allowPurge,
+				Recorder:   rec,
+				Now:        func() time.Time { return now },
+			}
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-d"}}); err != nil {
+				t.Fatal(err)
+			}
+
+			gotPV := &corev1.PersistentVolume{}
+			if err := c.Get(ctx, types.NamespacedName{Name: "pv-d"}, gotPV); err != nil {
+				t.Fatal(err)
+			}
+			evs := drainEvents(rec)
+			if tc.wantPurged {
+				if gotPV.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+					t.Fatalf("expected PV purged to Delete, got %s", gotPV.Spec.PersistentVolumeReclaimPolicy)
+				}
+				return
+			}
+			if gotPV.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+				t.Fatalf("expected PV retained under default config, got %s", gotPV.Spec.PersistentVolumeReclaimPolicy)
+			}
+			gotTV := &voltrashv1alpha1.TrashedVolume{}
+			if err := c.Get(ctx, types.NamespacedName{Namespace: "ns-default", Name: tvName}, gotTV); err != nil {
+				t.Fatal(err)
+			}
+			if gotTV.Status.Phase != voltrashv1alpha1.TrashedVolumePhasePurgeDisabled {
+				t.Fatalf("TV phase = %q, want PurgeDisabled", gotTV.Status.Phase)
+			}
+			if tc.wantDisable && !hasEvent(evs, eventReasonPurgeDisabled) {
+				t.Fatalf("expected PurgeDisabled event, got %v", evs)
+			}
+		})
+	}
+}
+
 func TestPerNamespaceQuotaSkipAndAnnotations(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)

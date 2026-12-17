@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"flag"
 	"math"
 	"strings"
 	"testing"
@@ -31,7 +32,7 @@ func defaultTestFlags() managerFlags {
 		maxRetentionRaw:          "720h",
 		metricsCertName:          "tls.crt",
 		metricsCertKey:           "tls.key",
-		allowPurge:               true,
+		allowPurge:               false,
 		pauseExpiry:              false,
 		expiringSoonThresholdRaw: "24h",
 		maxTrashedVolumesPerNS:   0,
@@ -116,6 +117,68 @@ func TestValidateFlagsRejectsInvalidInputs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAllowPurgeFlagDefaultsToDeny pins the security invariant that immediate
+// purge is deny-by-default: the registered --allow-purge flag must default to
+// false, its help must state the denial explicitly, and only an explicit
+// --allow-purge=true may enable it. A regression here silently re-opens
+// irreversible reclamation, so it is asserted at the flag-registration source.
+func TestAllowPurgeFlagDefaultsToDeny(t *testing.T) {
+	newBound := func(t *testing.T) (*flag.FlagSet, *managerFlags) {
+		t.Helper()
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		f := &managerFlags{}
+		bindFlags(fs, f)
+		return fs, f
+	}
+
+	t.Run("registered default is false with deny-by-default help", func(t *testing.T) {
+		fs, f := newBound(t)
+		fl := fs.Lookup("allow-purge")
+		if fl == nil {
+			t.Fatal("allow-purge flag not registered")
+		}
+		if fl.DefValue != "false" {
+			t.Fatalf("allow-purge default = %q, want %q", fl.DefValue, "false")
+		}
+		if f.allowPurge {
+			t.Fatal("allowPurge defaulted to true, want false")
+		}
+		if !strings.Contains(strings.ToLower(fl.Usage), "default") {
+			t.Fatalf("allow-purge help does not document the deny-by-default stance: %q", fl.Usage)
+		}
+	})
+
+	t.Run("no flag stays deny", func(t *testing.T) {
+		fs, f := newBound(t)
+		if err := fs.Parse(nil); err != nil {
+			t.Fatalf("Parse() error: %v", err)
+		}
+		if f.allowPurge {
+			t.Fatal("allowPurge = true without --allow-purge, want false")
+		}
+	})
+
+	t.Run("explicit false stays deny", func(t *testing.T) {
+		fs, f := newBound(t)
+		if err := fs.Parse([]string{"--allow-purge=false"}); err != nil {
+			t.Fatalf("Parse() error: %v", err)
+		}
+		if f.allowPurge {
+			t.Fatal("allowPurge = true with --allow-purge=false, want false")
+		}
+	})
+
+	t.Run("explicit true opts in", func(t *testing.T) {
+		fs, f := newBound(t)
+		if err := fs.Parse([]string{"--allow-purge=true"}); err != nil {
+			t.Fatalf("Parse() error: %v", err)
+		}
+		if !f.allowPurge {
+			t.Fatal("allowPurge = false with --allow-purge=true, want true")
+		}
+	})
 }
 
 // TestValidateFlagsMaxRetentionZeroGuidance asserts that passing 0 for
