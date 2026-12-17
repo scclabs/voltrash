@@ -164,3 +164,6 @@ jobs:
           ! helm template voltrash charts/voltrash --set replicas=2 --set leaderElection=true --set podDisruptionBudget.enabled=true --set podDisruptionBudget.maxUnavailable="0%" >/dev/null 2>&1
           ! helm template voltrash charts/voltrash --set replicas=2 --set leaderElection=true --set podDisruptionBudget.enabled=true --set podDisruptionBudget.minAvailable="100%" >/dev/null 2>&1
           ! helm template voltrash charts/voltrash --set maxRetention=720 >/dev/null 2>&1
+          # maxRetention no longer accepts the 0 "no limit" sentinel (fail-open cap).
+          ! helm template voltrash charts/voltrash --set maxRetention=0 >/dev/null 2>&1
+          ! helm template voltrash charts/voltrash --set maxRetention="0h" >/dev/null 2>&1
