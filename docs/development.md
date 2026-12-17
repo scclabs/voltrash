@@ -71,10 +71,21 @@ helm template voltrash charts/voltrash --namespace voltrash-system \
 
 ### 发布工作流（`.github/workflows/release.yml`）
 
-推送 `v<major>.<minor>.<patch>` 标签或手动从 `main` 分支触发 `.github/workflows/release.yml`（需输入 `MAJOR.MINOR.PATCH` 版本号），将自动执行：
+推送 `v<major>.<minor>.<patch>` 标签或手动从 `main` 分支触发 `.github/workflows/release.yml`（需输入 `MAJOR.MINOR.PATCH` 版本号），将自动执行（推送的标签**必须指向已并入 `main` 的提交**，否则发布在第一步即被拒绝）：
 
-1. **Verify before release**：运行 `make verify-generated`、`make test`、`make lint-config`、`make lint`、`make helm-lint` 校验门禁。
+1. **Verify before release**：先做祖先校验——对 tag 推送事件执行 `git fetch origin main` 与 `git merge-base --is-ancestor "$GITHUB_SHA" origin/main`，非 `main` 祖先的提交直接失败退出（`actions/checkout` 使用 `fetch-depth: 0` 拉取完整历史，避免浅克隆让该判断静默失效；`workflow_dispatch` 路径仍由 `refs/heads/main` 断言把关）；随后运行 `make verify-generated`、`make test`、`make lint-config`、`make lint`、`make helm-lint` 校验门禁。
 2. **Publish the operator image**：基于仓库 `Dockerfile` 使用 `docker buildx` 原生交叉编译并推送多架构 distroless 容器镜像 `ghcr.io/scclabs/voltrash:<version>`（`linux/amd64`、`linux/arm64`）。
 3. **Build kubectl-voltrash CLI binaries**：交叉编译 `linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64` CLI 压缩包并生成 `checksums.txt`。
 4. **Publish the Helm chart**：校验、打包并推送 Helm Chart 至 `oci://ghcr.io/scclabs/charts/voltrash:<version>`。
 5. **Publish GitHub Release**：创建对应的 GitHub Release（`v<version>`），生成变更说明并附带镜像地址、Chart 地址及预编译 CLI 归档与校验文件。
+
+#### 发布的人工前提（GitHub 侧设置，代码仓无法代劳）
+
+`release.yml` 只能在流水线内部做校验。以下门禁属于 **GitHub 仓库设置**，必须由仓库管理员手动配置，代码仓与 CI 无法代替：
+
+1. **受保护 environment**：在 `Settings → Environments` 创建名为 `release` 的环境，并添加 **Required reviewers**（必需审批人）。`image`、`chart`、`github-release` 三个发布 job 均引用 `environment: release`，因此推送镜像、推送 Chart 与创建 Release 都会暂停等待人工批准。
+   - 说明：GitHub 会为**每个引用该环境的 job** 各自发起一次审批请求，因此一次发布可能出现多次审批弹窗；如希望只审批一次，可改为仅在 `verify` job 上挂载 `environment`，但那样审批点会前移到测试之前。
+2. **Tag 保护规则**：为 `v*` 添加 tag protection rule（`Settings → Rules → Rulesets` 中的 tag ruleset，或旧的 tag protection），仅允许受信任角色创建与推送 `v*` 标签，防止任意协作者在任意提交上打发布标签。
+3. **main 分支保护**：为 `main` 启用 branch protection / ruleset，要求通过 PR 审查与必需状态检查后再合并，确保发布源是经审查的提交。
+
+三项配置就位后，即使有人推送了指向非 `main` 提交的 `v*` 标签，流水线也会在 `verify` 的祖先校验处直接失败，任何镜像、Chart 或 Release 发布动作都不会执行。
