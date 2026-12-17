@@ -331,13 +331,32 @@ func LabelValue(s string) (string, bool) {
 	return s, true
 }
 
-// OriginalReclaimPolicy returns the saved reclaim policy from annotations,
-// allowing only Retain or Delete and defaulting to Delete otherwise.
-func OriginalReclaimPolicy(annotations map[string]string) corev1.PersistentVolumeReclaimPolicy {
-	if annotations[AnnotationOriginalReclaimPolicy] == string(corev1.PersistentVolumeReclaimRetain) {
-		return corev1.PersistentVolumeReclaimRetain
+// KnownOriginalReclaimPolicy returns the original reclaim policy recorded on a
+// managed PV and whether the annotation held a recognized value. It only
+// recognizes an exact "Retain" or "Delete": any other value (including a
+// missing or empty annotation) reports ok=false together with the conservative
+// Retain policy, so callers never restore Delete and risk the CSI destroying the
+// underlying storage on a lost or corrupted annotation.
+func KnownOriginalReclaimPolicy(annotations map[string]string) (corev1.PersistentVolumeReclaimPolicy, bool) {
+	switch annotations[AnnotationOriginalReclaimPolicy] {
+	case string(corev1.PersistentVolumeReclaimRetain):
+		return corev1.PersistentVolumeReclaimRetain, true
+	case string(corev1.PersistentVolumeReclaimDelete):
+		return corev1.PersistentVolumeReclaimDelete, true
+	default:
+		return corev1.PersistentVolumeReclaimRetain, false
 	}
-	return corev1.PersistentVolumeReclaimDelete
+}
+
+// OriginalReclaimPolicy returns the saved reclaim policy from annotations. It
+// fails safe to Retain when the annotation is missing, empty, or holds any value
+// other than Retain or Delete, so a lost or corrupted annotation can never cause
+// the CSI to destroy the backing storage. Callers that must distinguish a
+// recognized value from the fail-safe fallback should use
+// KnownOriginalReclaimPolicy.
+func OriginalReclaimPolicy(annotations map[string]string) corev1.PersistentVolumeReclaimPolicy {
+	policy, _ := KnownOriginalReclaimPolicy(annotations)
+	return policy
 }
 
 // RestoreTarget returns the target PVC name for restoration: restoreClaimName

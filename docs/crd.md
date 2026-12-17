@@ -156,7 +156,7 @@ kubectl voltrash recover-orphan pvc-8f9e1a2b-... --to-namespace demo-recovery --
 | TrashedVolume Label | `voltrash.scclabs.dev/storageclass` / `claim` / `volume` | 控制器自动写入的可检索标准化标签（当对应值非空且为合法标签值时附加） |
 | PV Label | `voltrash.scclabs.dev/managed=true` | 该 PV 由 `voltrash` 托管（已从 `Delete` 改为 `Retain`） |
 | PV Label | `voltrash.scclabs.dev/trash=true` | 该 PV 处于回收站中 |
-| PV Annotation | `voltrash.scclabs.dev/original-reclaim-policy` | 托管前的回收策略 |
+| PV Annotation | `voltrash.scclabs.dev/original-reclaim-policy` | 托管前的回收策略；还原时仅精确 `Delete` 才还原为 `Delete`，缺失、为空或非法值一律 fail-safe 保持 `Retain` 并发出 `OriginalReclaimPolicyUnknown` Warning Event，避免注解被清空/污染后由 CSI 误销毁底层存储 |
 | PV Annotation | `voltrash.scclabs.dev/trashed-at` / `expire-at` | 进入回收站时间与过期时间（RFC3339） |
 | PV Annotation | `voltrash.scclabs.dev/trashed-volume` | 已创建的 `TrashedVolume` 名称（用于确保仅创建一次） |
 | PV Annotation | `voltrash.scclabs.dev/trashed-volume-uid` | 控制器创建的 `TrashedVolume` UID（或跳过/拦截时的哨兵 UID），防止删除重建或跨命名空间伪造恢复 |
@@ -186,6 +186,7 @@ kubectl voltrash recover-orphan pvc-8f9e1a2b-... --to-namespace demo-recovery --
 | `RestoreInvalid` / `PurgeInvalid` | Warning | TrashedVolume（关联 PV） | `TrashedVolume` 与 PV 记录的命名空间 UID / 视图 UID / 规格不匹配，或 `restoreLabels`/`restoreAnnotations` 非法 |
 | `PurgeDisabled` / `Purged` | Warning / Normal | TrashedVolume / PV | 全局或命名空间策略禁用立即清空，或已完成立即清空释放 |
 | `Expired` | Normal | PV | 保留期到期并还原原回收策略交由 CSI 清理 |
+| `OriginalReclaimPolicyUnknown` | Warning | PV | 托管 PV 的 `original-reclaim-policy` 注解缺失、为空或非法，已 fail-safe 保持 `Retain`（绝不还原为 `Delete`），需人工核验底层存储 |
 
 ## 注意事项与行为边界
 

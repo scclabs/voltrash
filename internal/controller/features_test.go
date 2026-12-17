@@ -1176,9 +1176,20 @@ func TestPerNamespaceQuotaEvictOldestAPIReaderCacheLagGuard(t *testing.T) {
 	})
 }
 
-func TestEffectiveMaxRetentionDefaultsWhenDefaultRetentionUnset(t *testing.T) {
-	if got := (&TrashReconciler{MaxRetention: 0}).effectiveMaxRetention(); got != 0 {
-		t.Fatalf("MaxRetention=0 => %v, want 0", got)
+// TestEffectiveMaxRetentionNeverUnbounded guards against the fail-open sentinel
+// where MaxRetention == 0 previously disabled the retention cap entirely. A
+// zero-value reconciler (both MaxRetention and DefaultRetention unset) must
+// still enforce trash.DefaultMaxRetention so tenants cannot extend retention
+// without bound via spec.extendUntil or Namespace/StorageClass annotations.
+func TestEffectiveMaxRetentionNeverUnbounded(t *testing.T) {
+	if got := (&TrashReconciler{}).effectiveMaxRetention(); got < trash.DefaultMaxRetention {
+		t.Fatalf("zero-value reconciler => %v, want >= trash.DefaultMaxRetention (%v)", got, trash.DefaultMaxRetention)
+	}
+	if got := (&TrashReconciler{}).effectiveMaxRetention(); got <= 0 {
+		t.Fatalf("zero-value reconciler => %v, want a positive cap (0 no longer means unbounded)", got)
+	}
+	if got := (&TrashReconciler{DefaultRetention: 40 * 24 * time.Hour}).effectiveMaxRetention(); got != 40*24*time.Hour {
+		t.Fatalf("DefaultRetention=40d, MaxRetention=0 => %v, want 40d (default must never be capped below itself)", got)
 	}
 	if got := (&TrashReconciler{MaxRetention: 72 * time.Hour}).effectiveMaxRetention(); got != trash.DefaultRetention {
 		t.Fatalf("DefaultRetention=0, MaxRetention=72h => %v, want DefaultRetention (%v)", got, trash.DefaultRetention)
@@ -1188,6 +1199,81 @@ func TestEffectiveMaxRetentionDefaultsWhenDefaultRetentionUnset(t *testing.T) {
 	}
 	if got := (&TrashReconciler{DefaultRetention: 24 * time.Hour, MaxRetention: 72 * time.Hour}).effectiveMaxRetention(); got != 72*time.Hour {
 		t.Fatalf("DefaultRetention=24h, MaxRetention=72h => %v, want 72h", got)
+	}
+}
+
+// TestReconcileExtendAlwaysCapped verifies that the retention cap is enforced
+// against spec.extendUntil in every configuration, including a zero-value
+// reconciler (MaxRetention unset falls back to trash.DefaultMaxRetention) and
+// absurdly large extension requests (100 years). The backing PV's expire-at must
+// never be pushed past trashedAt + effectiveMax.
+func TestReconcileExtendAlwaysCapped(t *testing.T) {
+	trashedAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	storedExpire := trashedAt.Add(24 * time.Hour)
+	const hundredYears = 100 * 365 * 24 * time.Hour
+
+	cases := []struct {
+		name             string
+		maxRetention     time.Duration
+		defaultRetention time.Duration
+	}{
+		{name: "zero-value reconciler falls back to DefaultMaxRetention", maxRetention: 0, defaultRetention: 0},
+		{name: "explicit cap rejects 100-year extension", maxRetention: 720 * time.Hour, defaultRetention: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-capped", UID: "uid-capped"}}
+			tvName := trash.TrashedVolumeName("data", "claim-capped")
+			pv := newTrashedPV("pv-capped", "ns-capped", "uid-capped", "data", "claim-capped", tvName, "tv-uid-capped")
+			pv.Annotations[trash.AnnotationTrashedAt] = trashedAt.Format(time.RFC3339)
+			pv.Annotations[trash.AnnotationExpireAt] = storedExpire.Format(time.RFC3339)
+
+			requested := metav1.NewTime(trashedAt.Add(hundredYears))
+			tv := &voltrashv1alpha1.TrashedVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: tvName, Namespace: "ns-capped", UID: "tv-uid-capped", Generation: 2},
+				Spec: voltrashv1alpha1.TrashedVolumeSpec{
+					ClaimName:        "data",
+					VolumeName:       "pv-capped",
+					Capacity:         resource.MustParse("10Gi"),
+					StorageClassName: "standard",
+					AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					TrashedAt:        metav1.NewTime(trashedAt),
+					ExpireAt:         metav1.NewTime(storedExpire),
+					ExtendUntil:      &requested,
+				},
+			}
+
+			c := newSecurityClient(t, ns, pv, tv)
+			r := &TrashReconciler{
+				Client:           c,
+				MaxRetention:     tc.maxRetention,
+				DefaultRetention: tc.defaultRetention,
+				Recorder:         events.NewFakeRecorder(10),
+				Now:              func() time.Time { return trashedAt.Add(time.Hour) },
+			}
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-capped"}}); err != nil {
+				t.Fatal(err)
+			}
+
+			gotPV := &corev1.PersistentVolume{}
+			if err := c.Get(ctx, types.NamespacedName{Name: "pv-capped"}, gotPV); err != nil {
+				t.Fatal(err)
+			}
+			if exp, _ := trash.ExpireAtFrom(gotPV.Annotations); !exp.Equal(storedExpire) {
+				t.Fatalf("PV expire-at = %v, want unchanged %v (100-year extension must be rejected)", exp, storedExpire)
+			}
+
+			gotTV := &voltrashv1alpha1.TrashedVolume{}
+			if err := c.Get(ctx, types.NamespacedName{Namespace: "ns-capped", Name: tvName}, gotTV); err != nil {
+				t.Fatal(err)
+			}
+			cond := apimeta.FindStatusCondition(gotTV.Status.Conditions, voltrashv1alpha1.ConditionTypeRetentionExtended)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != eventReasonExtendRejected {
+				t.Fatalf("expected ExtendRejected condition, got %+v", cond)
+			}
+		})
 	}
 }
 
@@ -1396,4 +1482,83 @@ func TestPurgeRecoveryUnderPauseExpiryAndFinishRestoreCacheLag(t *testing.T) {
 			t.Fatalf("expected TrashedVolume deleted via APIReader fallback, got err=%v", err)
 		}
 	})
+}
+
+func TestExpireFailsSafeToRetainWhenOriginalPolicyAnnotationMissing(t *testing.T) {
+	ctx := context.Background()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-demo", UID: "uid-demo"}}
+	// A managed, trashed, Released PV whose original-reclaim-policy annotation was
+	// wiped; expire-at is already in the past so Reconcile reaches the expiry
+	// reclaim path that restores the recorded policy.
+	pv := newTrashedPV("pv-lost-ann", "ns-demo", "uid-demo", "data", "claim-1", "tv-lost-ann", "tv-uid-lost-ann")
+	expired := time.Unix(1700000000, 0).UTC()
+	pv.Annotations[trash.AnnotationExpireAt] = expired.Add(-time.Hour).Format(time.RFC3339)
+	delete(pv.Annotations, trash.AnnotationOriginalReclaimPolicy)
+	tv := &voltrashv1alpha1.TrashedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "tv-lost-ann", Namespace: "ns-demo", UID: "tv-uid-lost-ann"},
+		Spec: voltrashv1alpha1.TrashedVolumeSpec{
+			ClaimName:        "data",
+			VolumeName:       "pv-lost-ann",
+			Capacity:         resource.MustParse("10Gi"),
+			StorageClassName: "standard",
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			TrashedAt:        metav1.NewTime(expired.Add(-24 * time.Hour)),
+			ExpireAt:         metav1.NewTime(expired),
+		},
+	}
+
+	c := newSecurityClient(t, ns, pv, tv)
+	rec := events.NewFakeRecorder(30)
+	r := &TrashReconciler{
+		Client:           c,
+		DefaultRetention: 24 * time.Hour,
+		Recorder:         rec,
+		Now:              func() time.Time { return expired.Add(time.Hour) },
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "pv-lost-ann"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotPV := &corev1.PersistentVolume{}
+	if err := c.Get(ctx, types.NamespacedName{Name: "pv-lost-ann"}, gotPV); err != nil {
+		t.Fatal(err)
+	}
+	// Fail-safe: restoring Delete here would hand the PV to the CSI for storage
+	// destruction after the TrashedVolume (recovery view) is already deleted.
+	if gotPV.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+		t.Fatalf("expired PV with wiped annotation reclaim policy = %q, want Retain (fail-safe)", gotPV.Spec.PersistentVolumeReclaimPolicy)
+	}
+	if trash.IsManaged(gotPV.Labels) || trash.IsTrashed(gotPV.Labels) {
+		t.Fatalf("expected PV unmanaged after reclaim, got labels=%v", gotPV.Labels)
+	}
+	if evs := drainEvents(rec); !hasEvent(evs, eventReasonOriginalReclaimPolicyUnknown) {
+		t.Fatalf("expected %s Warning Event, got %v", eventReasonOriginalReclaimPolicyUnknown, evs)
+	}
+}
+
+func TestUnmanageFailsSafeToRetainWhenOriginalPolicyAnnotationMissing(t *testing.T) {
+	ctx := context.Background()
+	pv := newBoundPV("pv-unmanage-lost", "ns-enabled", "c-um", "fast", true)
+	delete(pv.Annotations, trash.AnnotationOriginalReclaimPolicy)
+
+	c := newSecurityClient(t, pv)
+	rec := events.NewFakeRecorder(10)
+	r := &ProtectReconciler{Client: c, Recorder: rec}
+	if err := r.unmanagePV(ctx, pv); err != nil {
+		t.Fatal(err)
+	}
+
+	got := &corev1.PersistentVolume{}
+	if err := c.Get(ctx, types.NamespacedName{Name: "pv-unmanage-lost"}, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+		t.Fatalf("unmanaged PV with wiped annotation reclaim policy = %q, want Retain (fail-safe)", got.Spec.PersistentVolumeReclaimPolicy)
+	}
+	if trash.IsManaged(got.Labels) {
+		t.Fatalf("expected managed label removed, got %v", got.Labels)
+	}
+	if evs := drainEvents(rec); !hasEvent(evs, eventReasonOriginalReclaimPolicyUnknown) {
+		t.Fatalf("expected %s Warning Event, got %v", eventReasonOriginalReclaimPolicyUnknown, evs)
+	}
 }

@@ -30,10 +30,9 @@
     "extraArgs": { "type": "array", "items": { "type": "string" } },
     "defaultRetention": { "type": "string", "minLength": 1 },
     "maxRetention": {
-      "oneOf": [
-        { "type": "string", "minLength": 1 },
-        { "type": "integer", "enum": [0] }
-      ]
+      "type": "string",
+      "minLength": 1,
+      "not": { "enum": ["0", "0s", "0m", "0h", "0d"] }
     },
     "allowPurge": { "type": "boolean" },
     "pauseExpiry": { "type": "boolean" },

@@ -54,25 +54,26 @@ import (
 )
 
 const (
-	eventReasonTrashed            = "Trashed"
-	eventReasonInvalidRetention   = "InvalidRetention"
-	eventReasonRetentionCapped    = "RetentionCapped"
-	eventReasonRetentionExtended  = "RetentionExtended"
-	eventReasonExtendRejected     = "ExtendRejected"
-	eventReasonRestoring          = "Restoring"
-	eventReasonRestored           = "Restored"
-	eventReasonRestoreConflict    = "RestoreConflict"
-	eventReasonRestoreInvalid     = "RestoreInvalid"
-	eventReasonPurgeInvalid       = "PurgeInvalid"
-	eventReasonPurgeDisabled      = "PurgeDisabled"
-	eventReasonInvalidAllowPurge  = "InvalidAllowPurge"
-	eventReasonPurged             = "Purged"
-	eventReasonExpired            = "Expired"
-	eventReasonExpiringSoon       = "ExpiringSoon"
-	eventReasonExpiryPaused       = "ExpiryPaused"
-	eventReasonInvalidQuota       = "InvalidQuota"
-	eventReasonTrashQuotaExceeded = "TrashQuotaExceeded"
-	eventReasonTrashQuotaEvicted  = "TrashQuotaEvicted"
+	eventReasonTrashed                      = "Trashed"
+	eventReasonInvalidRetention             = "InvalidRetention"
+	eventReasonRetentionCapped              = "RetentionCapped"
+	eventReasonRetentionExtended            = "RetentionExtended"
+	eventReasonExtendRejected               = "ExtendRejected"
+	eventReasonRestoring                    = "Restoring"
+	eventReasonRestored                     = "Restored"
+	eventReasonRestoreConflict              = "RestoreConflict"
+	eventReasonRestoreInvalid               = "RestoreInvalid"
+	eventReasonPurgeInvalid                 = "PurgeInvalid"
+	eventReasonPurgeDisabled                = "PurgeDisabled"
+	eventReasonInvalidAllowPurge            = "InvalidAllowPurge"
+	eventReasonPurged                       = "Purged"
+	eventReasonExpired                      = "Expired"
+	eventReasonExpiringSoon                 = "ExpiringSoon"
+	eventReasonExpiryPaused                 = "ExpiryPaused"
+	eventReasonInvalidQuota                 = "InvalidQuota"
+	eventReasonTrashQuotaExceeded           = "TrashQuotaExceeded"
+	eventReasonTrashQuotaEvicted            = "TrashQuotaEvicted"
+	eventReasonOriginalReclaimPolicyUnknown = "OriginalReclaimPolicyUnknown"
 
 	eventActionTrash      = "Trash"
 	eventActionExtend     = "Extend"
@@ -459,7 +460,7 @@ func (r *TrashReconciler) resolveRetentionFromMeta(
 		resolved = defaultRet
 	}
 
-	if effectiveMax := r.effectiveMaxRetention(); effectiveMax > 0 && resolved > effectiveMax {
+	if effectiveMax := r.effectiveMaxRetention(); resolved > effectiveMax {
 		requested := resolved
 		resolved = effectiveMax
 		if sourceObj != nil {
@@ -883,7 +884,7 @@ func (r *TrashReconciler) skipIntakeOnQuotaExceeded(
 	maxVolumes int,
 	maxBytes int64,
 ) error {
-	reclaimPolicy := trash.OriginalReclaimPolicy(pv.Annotations)
+	reclaimPolicy := restoreReclaimPolicy(ctx, r.Recorder, eventActionTrash, pv)
 	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, reclaimPVPatch(reclaimPolicy))
 	if err != nil {
 		return err
@@ -1910,15 +1911,22 @@ func (r *TrashReconciler) finishRestore(ctx context.Context, pv *corev1.Persiste
 	return nil
 }
 
+// effectiveMaxRetention returns the maximum total retention applied to intake
+// annotations and TrashedVolume.spec.extendUntil. It never returns a non-positive
+// value: when MaxRetention is unset (zero, e.g. a zero-value reconciler) it falls
+// back to trash.DefaultMaxRetention so the cap can never be silently disabled, and
+// it is raised to the configured default retention so the default itself is never
+// capped below. Callers may apply it unconditionally.
 func (r *TrashReconciler) effectiveMaxRetention() time.Duration {
-	if r.MaxRetention <= 0 {
-		return 0
+	base := r.MaxRetention
+	if base <= 0 {
+		base = trash.DefaultMaxRetention
 	}
-	return max(r.MaxRetention, r.defaultRetention())
+	return max(base, r.defaultRetention())
 }
 
 // reconcileExtend applies a tenant spec.extendUntil request monotonically onto
-// the backing PV's expire-at annotation, enforcing MaxRetention when enabled.
+// the backing PV's expire-at annotation, always enforcing effectiveMaxRetention.
 func (r *TrashReconciler) reconcileExtend(
 	ctx context.Context,
 	pv *corev1.PersistentVolume,
@@ -1945,26 +1953,25 @@ func (r *TrashReconciler) reconcileExtend(
 	if !ok {
 		trashedAt = tv.Spec.TrashedAt.Time.UTC().Truncate(time.Second)
 	}
-	if maxLimit := r.effectiveMaxRetention(); maxLimit > 0 {
-		maxDeadline := trashedAt.Add(maxLimit).UTC().Truncate(time.Second)
-		if requested.After(maxDeadline) {
-			msg := fmt.Sprintf("Requested extendUntil %s exceeds maximum retention deadline %s",
-				trash.FormatTime(requested), trash.FormatTime(maxDeadline))
-			prev := apimeta.FindStatusCondition(tv.Status.Conditions, voltrashv1alpha1.ConditionTypeRetentionExtended)
-			if prev == nil || prev.Status != metav1.ConditionFalse || prev.Reason != eventReasonExtendRejected || prev.Message != msg {
-				metrics.RecordOperation(metrics.OpExtend, metrics.ResultRejected)
-				recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonExtendRejected, eventActionExtend, "%s", msg)
-				logf.FromContext(ctx).Info("Rejected retention extension for PersistentVolume",
-					"claimNamespace", tv.Namespace, "trashedVolume", tv.Name,
-					"requested", trash.FormatTime(requested), "maxDeadline", trash.FormatTime(maxDeadline))
-			}
-			return pv, current, &metav1.Condition{
-				Type:    voltrashv1alpha1.ConditionTypeRetentionExtended,
-				Status:  metav1.ConditionFalse,
-				Reason:  eventReasonExtendRejected,
-				Message: msg,
-			}, msg, nil
+	// effectiveMaxRetention is always positive, so the cap is applied unconditionally.
+	maxDeadline := trashedAt.Add(r.effectiveMaxRetention()).UTC().Truncate(time.Second)
+	if requested.After(maxDeadline) {
+		msg := fmt.Sprintf("Requested extendUntil %s exceeds maximum retention deadline %s",
+			trash.FormatTime(requested), trash.FormatTime(maxDeadline))
+		prev := apimeta.FindStatusCondition(tv.Status.Conditions, voltrashv1alpha1.ConditionTypeRetentionExtended)
+		if prev == nil || prev.Status != metav1.ConditionFalse || prev.Reason != eventReasonExtendRejected || prev.Message != msg {
+			metrics.RecordOperation(metrics.OpExtend, metrics.ResultRejected)
+			recordEvent(r.Recorder, tv, pv, corev1.EventTypeWarning, eventReasonExtendRejected, eventActionExtend, "%s", msg)
+			logf.FromContext(ctx).Info("Rejected retention extension for PersistentVolume",
+				"claimNamespace", tv.Namespace, "trashedVolume", tv.Name,
+				"requested", trash.FormatTime(requested), "maxDeadline", trash.FormatTime(maxDeadline))
 		}
+		return pv, current, &metav1.Condition{
+			Type:    voltrashv1alpha1.ConditionTypeRetentionExtended,
+			Status:  metav1.ConditionFalse,
+			Reason:  eventReasonExtendRejected,
+			Message: msg,
+		}, msg, nil
 	}
 
 	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, pvMergePatch{
@@ -2173,6 +2180,25 @@ func (r *TrashReconciler) syncWaitingStatus(
 	return r.syncStatus(ctx, tv, want)
 }
 
+// restoreReclaimPolicy resolves the reclaim policy to restore on a managed PV
+// that is leaving voltrash protection (expiry, purge, quota eviction). It fails
+// safe: a missing, empty, or unrecognized original-reclaim-policy annotation
+// yields Retain, never Delete, because restoring Delete would let the CSI
+// destroy the backing storage while the recovery view is already gone. The
+// conservative fallback is observable via a Warning Event and a log line.
+func restoreReclaimPolicy(ctx context.Context, recorder events.EventRecorder, action string, pv *corev1.PersistentVolume) corev1.PersistentVolumeReclaimPolicy {
+	policy, ok := trash.KnownOriginalReclaimPolicy(pv.Annotations)
+	if ok {
+		return policy
+	}
+	recordEvent(recorder, pv, nil, corev1.EventTypeWarning, eventReasonOriginalReclaimPolicyUnknown, action,
+		"Original reclaim policy annotation %s on PersistentVolume %s is missing or unrecognized; failing safe to Retain",
+		trash.AnnotationOriginalReclaimPolicy, pv.Name)
+	logf.FromContext(ctx).Info("Original reclaim policy unknown, failing safe to Retain",
+		"pv", pv.Name, "action", action, "reclaimPolicy", policy)
+	return policy
+}
+
 func (r *TrashReconciler) reclaimPV(
 	ctx context.Context,
 	pv *corev1.PersistentVolume,
@@ -2196,7 +2222,7 @@ func (r *TrashReconciler) reclaimPVWithResult(
 		}
 	}
 
-	reclaimPolicy := trash.OriginalReclaimPolicy(pv.Annotations)
+	reclaimPolicy := restoreReclaimPolicy(ctx, r.Recorder, eventAction, pv)
 	updatedPV, err := patchPVMerge(ctx, r.Client, pv.Name, pv.ResourceVersion, reclaimPVPatch(reclaimPolicy))
 	if err != nil {
 		return err

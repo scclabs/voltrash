@@ -33,7 +33,9 @@ extraArgs: []
 defaultRetention: 168h
 
 # Maximum total retention duration from trashedAt allowed via Namespace/StorageClass
-# retention overrides and TrashedVolume.spec.extendUntil (e.g. 720h, 30d; set to 0 to disable).
+# retention overrides and TrashedVolume.spec.extendUntil (e.g. 720h, 30d). Must be a
+# positive duration: "0" is rejected. For effectively unbounded retention set an
+# explicit large value such as 87600h (10 years).
 maxRetention: 720h
 
 # Immediate reclamation when TrashedVolume.spec.purge is set to true is denied

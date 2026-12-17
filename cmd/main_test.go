@@ -90,7 +90,9 @@ func TestValidateFlagsRejectsInvalidInputs(t *testing.T) {
 		mutate func(*managerFlags)
 	}{
 		{"invalid default-retention", func(f *managerFlags) { f.defaultRetentionRaw = "0h" }},
-		{"invalid max-retention", func(f *managerFlags) { f.maxRetentionRaw = "-1h" }},
+		{"negative max-retention", func(f *managerFlags) { f.maxRetentionRaw = "-1h" }},
+		{"zero max-retention no longer disables the cap", func(f *managerFlags) { f.maxRetentionRaw = "0" }},
+		{"zero-hour max-retention no longer disables the cap", func(f *managerFlags) { f.maxRetentionRaw = "0h" }},
 		{"invalid expiring-soon-threshold", func(f *managerFlags) { f.expiringSoonThresholdRaw = "-5m" }},
 		{"invalid namespace-selector", func(f *managerFlags) { f.namespaceSelectorRaw = "a=b=c" }},
 		{"negative max-trashed-volumes", func(f *managerFlags) { f.maxTrashedVolumesPerNS = -1 }},
@@ -177,4 +179,26 @@ func TestAllowPurgeFlagDefaultsToDeny(t *testing.T) {
 			t.Fatal("allowPurge = false with --allow-purge=true, want true")
 		}
 	})
+}
+
+// TestValidateFlagsMaxRetentionZeroGuidance asserts that passing 0 for
+// --max-retention (the former "no limit" sentinel) is rejected with an
+// actionable message pointing to an explicit large value instead.
+func TestValidateFlagsMaxRetentionZeroGuidance(t *testing.T) {
+	for _, raw := range []string{"0", "0s", "0m", "0h", "0d"} {
+		t.Run(raw, func(t *testing.T) {
+			f := defaultTestFlags()
+			f.maxRetentionRaw = raw
+			_, err := validateFlags(&f)
+			if err == nil {
+				t.Fatalf("validateFlags(max-retention=%q) = nil error, want rejection", raw)
+			}
+			msg := err.Error()
+			for _, want := range []string{"--max-retention", "positive", "87600h"} {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("error %q should mention %q", msg, want)
+				}
+			}
+		})
+	}
 }

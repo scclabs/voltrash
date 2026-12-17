@@ -44,7 +44,7 @@ helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
 | `gomemlimit` | `"100MiB"` | 注入 `GOMEMLIMIT` 环境变量软限制 Go 堆内存（设 `""` 关闭） |
 | `env` | `[]` | 追加传给 manager 容器的自定义环境变量列表 |
 | `defaultRetention` | `168h` | 全局默认回收站保留时长（支持如 `168h`、`7d`、`1d12h`） |
-| `maxRetention` | `720h` | 保留期解析与 `spec.extendUntil` 允许的最大总保留时长（自 `trashedAt` 起算；设为 `0` 不限制） |
+| `maxRetention` | `720h` | 保留期解析与 `spec.extendUntil` 允许的最大总保留时长（自 `trashedAt` 起算；须为正值，`0` 会被拒绝；如需近乎无上限请显式给出很大的值，如 `87600h`） |
 | `allowPurge` | `false` | 是否允许通过 `TrashedVolume.spec.purge=true` 提前立即清空回收站卷；**默认拒绝**，需显式设为 `true` 开启（不可逆的破坏性动作）；Namespace 只能经 `allow-purge="false"` 进一步收紧 |
 | `pauseExpiry` | `false` | 暂停到期自动回收（保护、入站、恢复、延期与显式 `purge` 仍正常运行） |
 | `expiringSoonThreshold` | `24h` | 临期预警阈值（如 `24h`、`1d`；设为 `"0"` 关闭 `ExpiringSoon` 预警与临期指标） |
@@ -83,7 +83,7 @@ helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
 | `--metrics-cert-key` | `tls.key` | metrics TLS 私钥文件名 |
 | `--health-probe-bind-address` | `:8081` | `/healthz`（存活性）与 `/readyz`（等待所有 Informer 缓存同步完成）地址 |
 | `--default-retention` | `168h` | 全局默认回收站保留时长（支持 Go duration 与天单位如 `7d`、`1d12h`，需为正值） |
-| `--max-retention` | `720h` | 保留期解析与 `spec.extendUntil` 允许的最大总保留时长（设为 `0` 不限制；有效上限不低于 `--default-retention`） |
+| `--max-retention` | `720h` | 保留期解析与 `spec.extendUntil` 允许的最大总保留时长（须为正值，`0` 会被拒绝；如需近乎无上限请显式给出很大的值，如 `87600h`；有效上限不低于 `--default-retention`） |
 | `--allow-purge` | `false` | 是否允许通过 `TrashedVolume.spec.purge=true` 立即清空回收站卷；**默认拒绝**，需显式 `--allow-purge=true` 开启（不可逆的破坏性动作） |
 | `--pause-expiry` | `false` | 暂停到期自动回收（仍执行保护、入站、恢复、延期及允许范围内的显式清空） |
 | `--expiring-soon-threshold` | `24h` | 临期预警窗口时长（设为 `0` 禁用） |
