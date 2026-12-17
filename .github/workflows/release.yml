@@ -40,7 +40,36 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Full history is required so that the ancestry gate below can evaluate
+          # `git merge-base --is-ancestor`; a shallow clone (the default depth of 1)
+          # would silently defeat the check.
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Gate tag releases to commits that are on main
+        if: github.event_name == 'push'
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          git fetch origin main
+          # Resolve the pushed tag to the commit it points at. `github.sha` is not
+          # reliable for annotated tags (it may be the tag object's own SHA), so
+          # resolve explicitly via `refs/tags/<tag>^{commit}` and never fall back
+          # to `github.sha`. Any failure to fetch or resolve the tag is fail-closed.
+          git fetch --no-tags origin "+refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}" || {
+            echo "Refusing to release: cannot fetch tag ${TAG_NAME} from origin" >&2
+            exit 1
+          }
+          RELEASE_SHA="$(git rev-parse --verify "refs/tags/${TAG_NAME}^{commit}")" || {
+            echo "Refusing to release: cannot resolve tag ${TAG_NAME} to a commit" >&2
+            exit 1
+          }
+          if git merge-base --is-ancestor "$RELEASE_SHA" origin/main; then
+            echo "Tag ${TAG_NAME} (${RELEASE_SHA}) is an ancestor of origin/main; proceeding"
+          else
+            echo "Refusing to release: tag ${TAG_NAME} points to ${RELEASE_SHA}, which is not an ancestor of origin/main" >&2
+            exit 1
+          fi
 
       - name: Resolve version
         id: version
@@ -88,6 +117,9 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Protected environment: configure required reviewers on GitHub so publishing
+    # the image waits for an explicit human approval.
+    environment: release
     permissions:
       contents: read
       packages: write
@@ -170,6 +202,8 @@ jobs:
       - image
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Protected environment: publishing the chart waits for human approval.
+    environment: release
     permissions:
       contents: read
       packages: write
@@ -209,6 +243,8 @@ jobs:
       - chart
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Protected environment: creating the GitHub Release waits for human approval.
+    environment: release
     permissions:
       contents: write
     steps:
