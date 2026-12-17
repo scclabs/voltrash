@@ -73,7 +73,7 @@ helm template voltrash charts/voltrash --namespace voltrash-system \
 
 推送 `v<major>.<minor>.<patch>` 标签或手动从 `main` 分支触发 `.github/workflows/release.yml`（需输入 `MAJOR.MINOR.PATCH` 版本号），将自动执行（推送的标签**必须指向已并入 `main` 的提交**，否则发布在第一步即被拒绝）：
 
-1. **Verify before release**：先做祖先校验——对 tag 推送事件执行 `git fetch origin main` 与 `git merge-base --is-ancestor "$GITHUB_SHA" origin/main`，非 `main` 祖先的提交直接失败退出（`actions/checkout` 使用 `fetch-depth: 0` 拉取完整历史，避免浅克隆让该判断静默失效；`workflow_dispatch` 路径仍由 `refs/heads/main` 断言把关）；随后运行 `make verify-generated`、`make test`、`make lint-config`、`make lint`、`make helm-lint` 校验门禁。
+1. **Verify before release**：先做祖先校验——对 tag 推送事件先 `git fetch origin main` 拉取最新 `main`，再以 `git rev-parse --verify "refs/tags/<tag>^{commit}"` **显式解析标签指向的提交**（附注标签会剥离 tag 对象；**不**使用对附注标签不可靠的 `github.sha`），随后执行 `git merge-base --is-ancestor "$RELEASE_SHA" origin/main`；标签引用拉取失败、无法解析为提交、或提交非 `main` 祖先时均直接失败退出（`actions/checkout` 使用 `fetch-depth: 0` 拉取完整历史与标签，避免浅克隆让该判断静默失效；`workflow_dispatch` 路径仍由 `refs/heads/main` 断言把关）；随后运行 `make verify-generated`、`make test`、`make lint-config`、`make lint`、`make helm-lint` 校验门禁。
 2. **Publish the operator image**：基于仓库 `Dockerfile` 使用 `docker buildx` 原生交叉编译并推送多架构 distroless 容器镜像 `ghcr.io/scclabs/voltrash:<version>`（`linux/amd64`、`linux/arm64`）。
 3. **Build kubectl-voltrash CLI binaries**：交叉编译 `linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64` CLI 压缩包并生成 `checksums.txt`。
 4. **Publish the Helm chart**：校验、打包并推送 Helm Chart 至 `oci://ghcr.io/scclabs/charts/voltrash:<version>`。
