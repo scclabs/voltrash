@@ -153,5 +153,23 @@
         "egress": { "type": "array", "items": { "type": "object" } }
       }
     }
+  },
+  "if": {
+    "properties": {
+      "metrics": {
+        "properties": {
+          "secure": { "const": false }
+        }
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "networkPolicy": {
+        "properties": {
+          "enabled": { "const": true }
+        }
+      }
+    }
   }
 }

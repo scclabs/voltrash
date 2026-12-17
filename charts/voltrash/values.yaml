@@ -81,6 +81,9 @@ metrics:
   enabled: true
   # Serve metrics over HTTPS with TokenReview/SubjectAccessReview authn/authz.
   # Set to false to serve plain HTTP (default port 8080) without authn/authz.
+  # When false, networkPolicy.enabled MUST also be true so the unauthenticated
+  # endpoint is not reachable cluster-wide; the schema rejects the combination
+  # secure=false + networkPolicy.enabled=false.
   secure: true
   # Optional port override; defaults to 8443 when secure=true, 8080 when secure=false.
   port: null
@@ -97,7 +100,10 @@ metrics:
     authorization: {}
     bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
     tlsConfig:
-      insecureSkipVerify: true
+      # Verify the metrics server certificate by default. Set to true only when the
+      # metrics endpoint presents a certificate Prometheus cannot validate (for
+      # example a self-signed cert without a configured CA).
+      insecureSkipVerify: false
   prometheusRule:
     # Create a Prometheus Operator PrometheusRule (requires monitoring.coreos.com/v1 CRD).
     enabled: false
