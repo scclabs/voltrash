@@ -42,7 +42,7 @@ spec:
           - --health-probe-bind-address=:8081
           - --default-retention=168h
           - --max-retention=720h
-          - --allow-purge=true
+          - --allow-purge=false
         env:
         - name: GOMEMLIMIT
           value: "100MiB"

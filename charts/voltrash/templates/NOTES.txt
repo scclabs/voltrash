@@ -3,10 +3,16 @@ voltrash {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace
 It protects PersistentVolumes with Delete reclaim policy by switching them to
 Retain while Bound, creates TrashedVolume (vt) records when claims are deleted,
 supports self-service restoration, retention extension (max {{ .Values.maxRetention }}),
-immediate purge (allowPurge={{ .Values.allowPurge }}), and automatic expiry
-(pauseExpiry={{ .Values.pauseExpiry }}).
+immediate purge (allowPurge={{ .Values.allowPurge }}; denied by default), and automatic
+expiry (pauseExpiry={{ .Values.pauseExpiry }}).
 Retention resolves in order: Namespace annotation voltrash.scclabs.dev/retention
 > StorageClass annotation voltrash.scclabs.dev/retention > default {{ .Values.defaultRetention }}.
+{{- if .Values.allowPurge }}
+
+WARNING: Immediate purge (allowPurge=true) is ENABLED. TrashedVolume.spec.purge=true
+irreversibly hands the underlying volume back to CSI for deletion. Enable it only
+when destructive immediate reclamation is intended.
+{{- end }}
 {{- if .Values.pauseExpiry }}
 
 WARNING: Automatic expiration reclamation is PAUSED (pauseExpiry=true). Expired

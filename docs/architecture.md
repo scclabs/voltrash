@@ -22,7 +22,7 @@ PV 进入 Released
   │      └─► 先通过 APIReader 读取并校验元数据重建 PVC → 将 PV claimRef 直接绑定到新 PVC UID → Bound → 前置条件删除 TrashedVolume → 清理回收站标记（PV 保持 Retain 托管）
   ├──► 租户设置 spec.extendUntil（≤ trashedAt + max(--max-retention, --default-retention)；PurgeDisabled 阶段同样允许）
   │      └─► 单调更新 PV expire-at → 同步 status.expireAt 与 RetentionExtended Condition
-  ├──► 租户设置 spec.purge=true（需 --allow-purge=true 且 Namespace allow-purge 未禁用；监听 Namespace 实时热切换）
+  ├──► 租户设置 spec.purge=true（需运维显式开启 --allow-purge=true，默认拒绝，且 Namespace allow-purge 未禁用；监听 Namespace 实时热切换）
   │      └─► PV expire-at 落盘为当前时间 → 前置条件删除 TrashedVolume → 还原 Delete 并移除标记 → CSI 销毁
   └──► 到达 expire-at（未进入恢复流程；带确定性有界抖动防惊群）
          ├──► 若 --pause-expiry=true：跳过自动到期回收，保持当前阶段（Trashed 或 PurgeDisabled）并保留 ExpiryPaused=True
@@ -56,7 +56,7 @@ PV 进入 Released
 4. **延长保留期（Extend）**：租户可通过 `spec.extendUntil` 将过期时间向后延长（仅允许单调延后，绝不缩短 PV 上已有的 `expire-at`；即使此前因策略禁用清空进入 `PurgeDisabled` 阶段仍允许延期），总保留时长受 `effectiveMax = max(--max-retention, --default-retention)`（`--max-retention` 默认 `720h`，`0` 表示不限制）严格约束；超出上限时拒绝修改 PV 并记录 `ExtendRejected` Condition 与 Warning Event。集群管理员直接调整 PV 的 `voltrash.scclabs.dev/expire-at` 注解也会自动同步至 `TrashedVolume.status.expireAt`。
 5. **临期预警、立即清空、暂停到期与到期回收（ExpiringSoon / Purge / Pause Expiry / Expire）**：
    - **临期预警**：当 `--expiring-soon-threshold > 0`（默认 `24h`）且未暂停到期时，剩余时间落入 `(0, threshold]` 区间会设置 `ExpiringSoon=True` Condition 并针对每个 `expireAt` 时间戳发送一次 `ExpiringSoon` Warning Event；尚未进入窗口时控制器将 `RequeueAfter` 对齐至 `expireAt - threshold - now`。
-   - **立即清空（Purge）**：需同时满足全局 `--allow-purge=true` 且所属 Namespace 未通过 `voltrash.scclabs.dev/allow-purge="false"` 禁用（非法值遵循 fail-closed 禁用并发出 `InvalidAllowPurge` Warning Event）。`TrashReconciler` 监听 `Namespace` 元数据变更，在 `allow-purge` 注解放开后即时唤醒该命名空间内处于 `PurgeDisabled` 的卷完成清空。允许时先将 PV `expire-at` 落盘为当前时间（确保崩溃安全），再以前置条件删除 `TrashedVolume` 并将 `Released` PV 还原为原策略交由 CSI 销毁。
+   - **立即清空（Purge）**：需同时满足运维显式开启的全局 `--allow-purge=true`（**默认拒绝**，未显式开启时 `spec.purge=true` 的卷进入 `PurgeDisabled`）且所属 Namespace 未通过 `voltrash.scclabs.dev/allow-purge="false"` 禁用（非法值遵循 fail-closed 禁用并发出 `InvalidAllowPurge` Warning Event）。`TrashReconciler` 监听 `Namespace` 元数据变更，在 `allow-purge` 注解放开后即时唤醒该命名空间内处于 `PurgeDisabled` 的卷完成清空。允许时先将 PV `expire-at` 落盘为当前时间（确保崩溃安全），再以前置条件删除 `TrashedVolume` 并将 `Released` PV 还原为原策略交由 CSI 销毁。
    - **暂停到期（Pause Expiry）**：开启 `--pause-expiry=true` 时，控制器跳过自动到期回收（保护、入站、配额触发的 `skip`/`evict-oldest` 回收、恢复、延期与策略允许下的显式 `spec.purge=true` 均继续生效），立即为所有等待中的 `TrashedVolume`（含 `Trashed` 与 `PurgeDisabled` 阶段）设置 `ExpiryPaused=True` Condition 并抑制 `ExpiringSoon` Condition/Event（Prometheus 临期指标仍持续反映真实时间窗），同时暴露 `voltrash_expiry_paused=1` 指标。
    - **到期回收（Expire）**：未进入恢复流程且未暂停到期时，到期触发加入确定性有界抖动（对距到期较远的卷按 PV 名称哈希分散最高 2 分钟，避免批量删卷后同时到期引发 API Server 惊群）；到达回收时机后**先**携带 UID 与 ResourceVersion 前置条件删除 `TrashedVolume`（与并发 `restore`/`extendUntil` 冲突时中止清理），再以乐观并发还原为 `Delete` 并由 CSI 自动销毁。即便命名空间被删除，集群级 PV 仍会保留至到期并自动回收，管理员可通过 `kubectl voltrash list --orphans` 与 `recover-orphan` 在到期前安全找回。
 
