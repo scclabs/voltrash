@@ -62,7 +62,6 @@ helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
 | `metrics.certSecretName` | `""` | 可选 TLS Secret 名称（含 `tls.crt`、`tls.key`），启用时只读挂载并传入 `--metrics-cert-path` 替代自签证书 |
 | `metrics.serviceMonitor.enabled` | `false` | 在 `metrics.enabled=true` 时创建 Prometheus Operator `ServiceMonitor`（需集群已安装 `monitoring.coreos.com/v1` CRD；支持 `authorization` 优先于 `bearerTokenFile`、`tlsConfig`、`interval`、`scrapeTimeout`、`additionalLabels`） |
 | `metrics.prometheusRule.enabled` | `false` | 在 `metrics.enabled=true` 时创建 Prometheus Operator `PrometheusRule` 告警规则（支持 `additionalLabels`、`overdueFor: 30m`、`orphanFor: 1h`、`pausedFor: 2h`） |
-| `rbac.aggregateToDefaultRoles` | `true` | 是否安装自动聚合到内置 `view`/`edit`/`admin` 的租户 ClusterRole |
 | `podDisruptionBudget.enabled` | `false` | 是否创建 `policy/v1` `PodDisruptionBudget`（默认 `minAvailable: 1`；`maxUnavailable` 优先；当配置导致允许中断数为 0 时模板直接报错） |
 | `networkPolicy.enabled` | `false` | 是否创建 `networking.k8s.io/v1` `NetworkPolicy` 限制指标端口入站流量（`metrics.enabled=false` 时设为 `ingress: []` 全拒；支持 `metricsIngressFrom`、与默认 `metrics: enabled` 命名空间选择器组合的 `metricsIngressPodSelector`，以及可选 `egress` 规则） |
 | `priorityClassName` | `""` | Pod 优先级类名称 |
@@ -154,9 +153,9 @@ kubectl voltrash version
   - `Namespace`：只读元数据（`get`/`list`/`watch`）
   - `TokenReview` / `SubjectAccessReview`：仅在 `metrics.enabled && metrics.secure` 时授予 `create`（用于保护 `/metrics` 端点）
   - Leader 选举（开启时，命名空间级 Role）：`coordination.k8s.io/leases` 的 `create` 以及限定 `resourceNames: ["voltrash.scclabs.dev"]` 的 `get`/`update`/`patch`，加本命名空间 `events`（`create`/`patch`）
-- **租户聚合角色**（`rbac.aggregateToDefaultRoles=true` 时启用）：Chart 安装聚合 ClusterRole，自动聚合至内置 `view`/`edit`/`admin` 角色：
-  - `view`：`trashedvolumes` 只读（`get`/`list`/`watch`）
-  - `edit` / `admin`：额外授予 `patch`/`update`（用于触发 `spec.restore`、`spec.restoreLabels`/`restoreAnnotations`、`spec.extendUntil`、`spec.purge`）；**不授予 `create`、`delete` 及 `trashedvolumes/status` 写权限**
+- **租户 RBAC（由外部配置）**：`voltrash` 保持精简算子定位，Chart 与 Kustomize 清单仅安装控制器与指标所需的最小 RBAC，**不内置**租户角色或聚合 `ClusterRole`。集群管理员或上层多租户平台应按需在外部为租户授予命名空间级权限（例如通过自定义 `Role`/`RoleBinding` 或外部聚合 `ClusterRole`）：
+  - 只读租户（如 `view`）：授予 `voltrash.scclabs.dev/trashedvolumes` 的 `get`/`list`/`watch`
+  - 自助操作租户（如 `edit` / `admin`）：额外授予 `patch`/`update`（用于触发 `spec.restore`、`spec.restoreLabels`/`restoreAnnotations`、`spec.extendUntil`、`spec.purge`）；**不建议授予 `create`、`delete` 及 `trashedvolumes/status` 写权限**
 
 ## 卸载与彻底清理
 

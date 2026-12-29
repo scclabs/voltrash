@@ -144,7 +144,6 @@ jobs:
             --set metrics.prometheusRule.enabled=true >/dev/null
           helm template voltrash charts/voltrash --namespace voltrash-system \
             --set metrics.enabled=false \
-            --set rbac.aggregateToDefaultRoles=false \
             --set gomemlimit="" \
             --set networkPolicy.enabled=true >/dev/null
           helm template voltrash charts/voltrash --namespace voltrash-system \
@@ -167,3 +166,5 @@ jobs:
           # maxRetention no longer accepts the 0 "no limit" sentinel (fail-open cap).
           ! helm template voltrash charts/voltrash --set maxRetention=0 >/dev/null 2>&1
           ! helm template voltrash charts/voltrash --set maxRetention="0h" >/dev/null 2>&1
+          # Tenant aggregated ClusterRoles are managed externally, not by the chart.
+          ! helm template voltrash charts/voltrash --set rbac.aggregateToDefaultRoles=true >/dev/null 2>&1

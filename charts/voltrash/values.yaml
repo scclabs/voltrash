@@ -117,11 +117,6 @@ metrics:
     orphanFor: 1h
     pausedFor: 2h
 
-rbac:
-  # Install aggregated ClusterRoles that automatically aggregate into the
-  # built-in Kubernetes view/edit/admin roles.
-  aggregateToDefaultRoles: true
-
 resources:
   requests:
     cpu: 10m

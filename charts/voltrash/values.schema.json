@@ -105,13 +105,6 @@
         }
       }
     },
-    "rbac": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "aggregateToDefaultRoles": { "type": "boolean" }
-      }
-    },
     "resources": { "type": "object" },
     "imagePullSecrets": { "type": "array", "items": { "type": "object" } },
     "priorityClassName": { "type": "string" },
