@@ -13,7 +13,7 @@ internal/metrics/              无 init 副作用的 O(1) 增量/无锁 Promethe
 internal/controller/           ProtectReconciler、TrashReconciler、作用域裁剪缓存与 Map 驻留、直接 Informer 索引、零反射 JSON Merge Patch 与纯 Go testing/envtest/bench 测试
 internal/cli/                  零发现 client-go REST 客户端（无 controller-runtime 依赖）、pflag/Watch/分页/并发子命令实现与单元测试/基准测试
 config/                        Kustomize CRD、最小权限 RBAC、Manager 部署与 NetworkPolicy 清单
-charts/voltrash/               Helm Chart（含 crds/、values.schema.json、安全守卫、Service/ServiceMonitor/PrometheusRule、PDB、NetworkPolicy 与聚合租户角色）
+charts/voltrash/               Helm Chart（含 crds/、values.schema.json、安全守卫、Service/ServiceMonitor/PrometheusRule、PDB 与 NetworkPolicy）
 .github/workflows/             ci.yml（生成物/RBAC 一致性、-race 测试、解耦校验、Lint、Helm 矩阵）与 release.yml（校验门禁、Docker Buildx 多架构镜像、CLI 多平台归档、OCI Chart 与 Release）
 ```
 
